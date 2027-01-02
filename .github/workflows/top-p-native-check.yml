@@ -7,7 +7,7 @@ permissions:
 jobs:
   desktop:
     if: github.event.repository.fork && github.actor == github.repository_owner
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
@@ -61,7 +61,7 @@ jobs:
           retention-days: 7
   webkit:
     if: github.event.repository.fork && github.actor == github.repository_owner
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -99,7 +99,7 @@ jobs:
           retention-days: 7
   rust:
     if: github.event.repository.fork && github.actor == github.repository_owner
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 65
     env:
       CARGO_PROFILE_TEST_DEBUG: '0'

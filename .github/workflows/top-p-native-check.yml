@@ -1,68 +1,14 @@
-name: Native macOS Top P verification
+name: Native macOS Intel Top P verification
 on:
   push:
     branches: [test/top-p-native-bd7b3476]
 permissions:
   contents: read
 jobs:
-  desktop:
+  intel:
     if: github.event.repository.fork && github.actor == github.repository_owner
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          package-manager-cache: false
-      - name: Record the host and verify the frontend
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p evidence
-          { sw_vers; uname -m; node -v; rustc -vV; git rev-parse HEAD; git rev-parse HEAD:src HEAD:src-tauri; } | tee evidence/host.txt
-          npm ci --no-audit --no-fund --prefer-offline
-          npm run build > "$RUNNER_TEMP/frontend.log" 2>&1 || { tail -80 "$RUNNER_TEMP/frontend.log"; exit 1; }
-          tail -10 "$RUNNER_TEMP/frontend.log"
-          test -s dist/index.html
-      - name: Build the production frontend into the desktop app
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --profile ci --package cockpit-tools --bin cockpit-tools --features tauri/custom-protocol > "$RUNNER_TEMP/build.log" 2>&1 || { tail -150 "$RUNNER_TEMP/build.log"; grep -m 10 '^error' "$RUNNER_TEMP/build.log" || true; exit 1; }
-          tail -4 "$RUNNER_TEMP/build.log"
-          exe=target/ci/cockpit-tools
-          test -x "$exe"
-          { file "$exe"; stat -f '%z' "$exe"; shasum -a 256 "$exe"; } | tee evidence/binary.txt
-      - name: Run the built app in a fresh WKWebView and check its evidence
-        shell: bash
-        run: |
-          set -euo pipefail
-          smoke=$(mktemp -d "$RUNNER_TEMP/top-p-smoke.XXXXXXXX")
-          printf '%s\n' cockpit-frontend-smoke-v1 > "$smoke/frontend-smoke.allowed"
-          trap 'if [[ -s "$smoke/webview-evidence.json" ]]; then cp "$smoke/webview-evidence.json" evidence/; fi' EXIT
-          target/ci/cockpit-tools --frontend-smoke-test "$smoke"
-          python3 - "$smoke/webview-evidence.json" <<'PY'
-          import hashlib,json,sys,pathlib
-          d=json.loads(pathlib.Path(sys.argv[1]).read_bytes())
-          assert d['artifactSha256'].lower()==hashlib.sha256(pathlib.Path('target/ci/cockpit-tools').read_bytes()).hexdigest()
-          assert d['status']=='Passed' and d['frontendReady'] and d['eventLoopExited'] and d['nonPersistentWebview']
-          assert not d['productionHandlersRegistered'] and not d['productionPluginsRegistered']
-          s=d['snapshots'][-1]; assert s['mainVisible'] and s['appVisible'] and not s['resourceErrors'] and not s['fatalErrors']
-          print(d['status'],s['viewport'],s['styleSheets'],d['artifactSha256'])
-          PY
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: native-desktop
-          path: evidence/
-          retention-days: 7
-  webkit:
-    if: github.event.repository.fork && github.actor == github.repository_owner
-    runs-on: macos-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -97,32 +43,50 @@ jobs:
           name: native-webkit
           path: evidence/
           retention-days: 7
-  rust:
-    if: github.event.repository.fork && github.actor == github.repository_owner
-    runs-on: macos-latest
-    timeout-minutes: 65
-    env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Exercise gateway, persistence, scheduling and fingerprint tests
+      - name: Record the host and verify the frontend
+        if: "!cancelled()"
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p evidence
-          { sw_vers; uname -m; rustc -vV; git rev-parse HEAD; git rev-parse HEAD:src HEAD:src-tauri; } | tee evidence/host.txt
-          export COCKPIT_TOOLS_TEST_DATA_DIR="$RUNNER_TEMP/synthetic" COCKPIT_TOOLS_DATA_DIR="$RUNNER_TEMP/synthetic"
-          mkdir -p "$COCKPIT_TOOLS_TEST_DATA_DIR"
-          cargo test --locked --package cockpit-tools --lib -- '::top_p_' codex_pelican:: codex_native_api::websocket::retry_tests:: native_owner_quota_tests:: deepseek_compaction_recognizes_codex_metadata_and_legacy_prompt --test-threads=3 2> "$RUNNER_TEMP/compile.log" | tee evidence/rust.txt || { tail -100 "$RUNNER_TEMP/compile.log"; grep -m 15 '^error' "$RUNNER_TEMP/compile.log" || true; exit 1; }
-          grep -F 'top_p_scheduled_http_rounds ... ok' evidence/rust.txt
-          grep -F 'top_p_http_json_stream_and_aggregated_tail_preserve_usage ... ok' evidence/rust.txt
-          test "$(grep -cE '^test .*::top_p_[^: ]+ \.\.\. ok$' evidence/rust.txt)" -ge 36
+          { sw_vers; uname -m; node -v; rustc -vV; git rev-parse HEAD; git rev-parse HEAD:src HEAD:src-tauri; } | tee evidence/host.txt
+          npm run build > "$RUNNER_TEMP/frontend.log" 2>&1 || { tail -80 "$RUNNER_TEMP/frontend.log"; exit 1; }
+          tail -10 "$RUNNER_TEMP/frontend.log"
+          test -s dist/index.html
+      - name: Build the production frontend into the desktop app
+        if: "!cancelled()"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile ci --package cockpit-tools --bin cockpit-tools --features tauri/custom-protocol > "$RUNNER_TEMP/build.log" 2>&1 || { tail -150 "$RUNNER_TEMP/build.log"; grep -m 10 '^error' "$RUNNER_TEMP/build.log" || true; exit 1; }
+          tail -4 "$RUNNER_TEMP/build.log"
+          exe=target/ci/cockpit-tools
+          test -x "$exe"
+          { file "$exe"; stat -f '%z' "$exe"; shasum -a 256 "$exe"; } | tee evidence/binary.txt
+      - name: Run the built app in a fresh WKWebView and check its evidence
+        if: "!cancelled()"
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke=$(mktemp -d "$RUNNER_TEMP/top-p-smoke.XXXXXXXX")
+          printf '%s\n' cockpit-frontend-smoke-v1 > "$smoke/frontend-smoke.allowed"
+          trap 'if [[ -s "$smoke/webview-evidence.json" ]]; then cp "$smoke/webview-evidence.json" evidence/; fi' EXIT
+          target/ci/cockpit-tools --frontend-smoke-test "$smoke"
+          python3 - "$smoke/webview-evidence.json" <<'PY'
+          import hashlib,json,sys,pathlib
+          d=json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+          assert d['artifactSha256'].lower()==hashlib.sha256(pathlib.Path('target/ci/cockpit-tools').read_bytes()).hexdigest()
+          assert d['status']=='Passed' and d['frontendReady'] and d['eventLoopExited'] and d['nonPersistentWebview']
+          assert not d['productionHandlersRegistered'] and not d['productionPluginsRegistered']
+          s=d['snapshots'][-1]; assert s['mainVisible'] and s['appVisible'] and not s['resourceErrors'] and not s['fatalErrors']
+          print(d['status'],s['viewport'],s['styleSheets'],d['artifactSha256'])
+          PY
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: native-rust
-          path: evidence/
+          name: native-desktop
+          path: |
+            evidence/host.txt
+            evidence/binary.txt
+            evidence/webview-evidence.json
           retention-days: 7

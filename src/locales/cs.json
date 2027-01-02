@@ -3642,6 +3642,25 @@
     "other_group": "Ostatní modely"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P nadřazeného serveru {{value}}",
+      "reference": "Empirická referenční hodnota {{value}}",
+      "drift": "Možné zhoršení úsudku",
+      "conflict": "Nekonzistentní data v odpovědi",
+      "sample": "Vzorek {{index}}",
+      "reasoning": "Úloha na uvažování",
+      "fingerprint": "Otisk modelu",
+      "clientSet": "Nastaveno klientem",
+      "inherited": "Převzato z předchozího kola",
+      "upstreamSet": "Odesláno nadřazenému serveru",
+      "omitted": "Neodesláno nadřazenému serveru",
+      "review": "Otevřít opětovné ověření otisku",
+      "reviewUnavailable": "Účet není dostupný nebo se změnila přihlašovací identita.",
+      "reviewBusy": "Test se spouští nebo už běží.",
+      "reviewEditing": "Nejprve dokončete nastavení aktuálního testu.",
+      "reviewCost": "Spuštění testu otisku spotřebuje část kvóty účtu.",
+      "reviewModel": "Podporu vybraného modelu nelze potvrdit. Vyberte dostupný model."
+    },
     "card": {
       "accountId": "ID účtu",
       "profile": "Údaje o účtu",

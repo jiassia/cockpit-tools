@@ -182,9 +182,12 @@ async fn run_official_background_chat(
             .await;
             return Err(error);
         }
-        let mut output = pelican_consume_response(response, PELICAN_IDLE_TIMEOUT, &on_delta)
-            .await
-            .map_err(|error| error.replace(&token, "[redacted]"))?;
+        let context =
+            (purpose == "pelican").then(|| pelican_top_p::TopPContext::direct(&body, true));
+        let mut output =
+            pelican_consume_response(response, PELICAN_IDLE_TIMEOUT, &on_delta, context.as_ref())
+                .await
+                .map_err(|error| error.replace(&token, "[redacted]"))?;
         output.uses_official_authorization = true;
         output.quota = None;
         Ok((output, status.as_u16()))

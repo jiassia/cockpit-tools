@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isValidElement, type ReactElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { deferred, loadHookModule, settlePromises } from '../../../../tests/helpers/reactHookHarness';
 
 function all(node: unknown): ReactElement<Record<string, any>>[] {
@@ -29,7 +30,8 @@ function fixture(schedule: Record<string, unknown> = {}) {
   };
   const released: string[] = [];
   const pending = deferred<unknown>();
-  const t = (key: string) => key;
+  const t = (key: string, args?: { value?: string; index?: number }) =>
+    args?.value || args?.index ? `${key} ${args.value ?? args.index}` : key;
   const store = (fn: (s: typeof state) => unknown) => fn(state);
   const errors = { clear() {}, report(e: string) { assert.fail(e); } };
   const h = loadHookModule(new URL('./PelicanMonitor.tsx', import.meta.url), {
@@ -57,7 +59,7 @@ function fixture(schedule: Record<string, unknown> = {}) {
     './PelicanAccountPicker': { PelicanAccountPicker: 'accounts' },
     './pelicanUtils': { pelicanError: String },
     '../../SingleSelectDropdown': { SingleSelectDropdown: 'picker' },
-    '../../ModalErrorMessage': { ModalErrorMessage: 'error', useModalErrorState: () => errors },
+    '../../ModalErrorMessage': { ModalErrorMessage: () => null, useModalErrorState: () => errors },
   });
   const open = async () => {
     h.render(() => h.exports.PelicanMonitor({ mask: () => '***' }));
@@ -120,9 +122,12 @@ test('a slow history page from the previously selected account cannot replace th
   accountId = 'a';
   h.flush();
   await settlePromises();
-  pending.resolve({ items: [{ id: 1, model: 'old', status: 'suspect', checkedAt: 5, effort: 'high' }], hasMore: false });
+  pending.resolve({ items: [{ id: 1, model: 'old', status: 'suspect', checkedAt: 5, effort: 'high',
+    topP: { reasoning: { observed: 0.98, status: 'drift', source: 'completed', reference: 1 } } }], hasMore: false });
   await settlePromises();
-  const rows = all(h.flush()).filter(node => node.props.className?.includes('pelican-monitor-model'));
+  const view = h.flush();
+  assert.doesNotMatch(renderToStaticMarkup(view), /codex\.topP/);
+  const rows = all(view).filter(node => node.props.className?.includes('pelican-monitor-model'));
   assert.equal(rows.length, 1);
   assert.ok(rows[0].props.title.startsWith('latest'));
 });
@@ -296,11 +301,22 @@ test('combined history keeps the reasoning score separate from the fingerprint a
   });
   pending.resolve({ items: [{
     id: 8, checkedAt: 1, model: 'expected', effort: 'high', status: 'normal', score: 3,
+    topP: {
+      reasoning: { observed: 0.995, source: 'completed', status: 'drift', reference: 1 },
+      fingerprint: [{ observed: 1, source: 'completed', status: 'within_reference' },
+        { observed: 0.98, source: 'completed', status: 'drift', reference: 1 }, null],
+    },
     fingerprint: { verdict: 'low_confidence', prediction: 'other', probability: 0.63, streak: 3, limit: 3,
       status: 'suspect', withReasoning: true, autoExcluded: true, apiAction: 'paused' },
   }], hasMore: false });
   await settlePromises();
-  const nodes = all(h.flush());
+  const view = h.flush();
+  const html = renderToStaticMarkup(view);
+  assert.match(html, /topP\.reasoning.*0\.995.*topP\.fingerprint.*1\.00 \/ 0\.98 \/ —/);
+  assert.equal(html.match(/topP\.drift/g)?.length, 1);
+  assert.match(html, /topP\.sample 2/);
+  assert.doesNotMatch(html, /topP\.sample [13]/);
+  const nodes = all(view);
   const result = nodes.find(n => n.props.className?.includes('pelican-monitor-result'));
   assert.ok(result);
   const text = JSON.stringify(result.props.children);

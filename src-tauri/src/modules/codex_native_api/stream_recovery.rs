@@ -10,7 +10,7 @@ use super::{
     deadline::{self, Deadline},
     events::{SseDecoder, SseFrame},
     http::HttpResponseStream,
-    lifecycle::{stopping_error, RequestTracker},
+    lifecycle::{stopping_error, RequestTracker, TopPWire},
     mapping::Prepared,
     server::AppState,
 };
@@ -26,6 +26,7 @@ pub(super) const MAX_CAPTURED_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub(super) struct Candidate {
     request: reqwest::Request,
     reasoning: super::diagnostics::ReasoningSnapshot,
+    top_p: Option<TopPWire>,
     route: Route,
     captured: tokio::time::Instant,
     context: super::multi_agent_compat::Context,
@@ -117,6 +118,7 @@ impl Candidate {
         effective: &Value,
         request: &reqwest::Request,
         reasoning: super::diagnostics::ReasoningSnapshot,
+        top_p: Option<TopPWire>,
     ) -> Option<Box<Self>> {
         if !post_publish_eligible(prepared, effective) {
             return None;
@@ -132,6 +134,7 @@ impl Candidate {
         Some(Box::new(Self {
             request,
             reasoning,
+            top_p,
             route,
             captured: tokio::time::Instant::now(),
             context: prepared.multi_agent_context.clone(),
@@ -246,6 +249,7 @@ impl Candidate {
                     .map_or(0, <[u8]>::len);
                 tracker.begin_attempt("http");
                 tracker.upstream_reasoning(self.reasoning);
+                tracker.upstream_top_p(&self.route, self.top_p);
                 tracker.upstream_request_bytes(body_len);
                 tracker.upstream_headers(request.headers());
                 tracker.quota_request_started();

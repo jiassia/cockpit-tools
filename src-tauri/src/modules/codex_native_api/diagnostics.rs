@@ -298,6 +298,8 @@ pub struct DiagnosticAttempt {
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<crate::modules::codex_top_p::TopPObservation>,
     pub transport: String,
     #[serde(default)]
     pub upstream_identity_captured: bool,

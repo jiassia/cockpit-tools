@@ -76,6 +76,10 @@ pub struct RequestSize {
     /// HTTP adaptation. Stored on the attempt, not as a byte count.
     #[serde(skip)]
     pub(super) client_reasoning: Option<super::diagnostics::ReasoningSnapshot>,
+    #[serde(skip)]
+    pub(super) client_top_p_set: Option<bool>,
+    #[serde(skip)]
+    pub(super) top_p_inherited: Option<bool>,
     /// Decoded client JSON bytes, including whitespace. Field sizes use compact JSON.
     pub total_bytes: u64,
     pub input_bytes: u64,
@@ -83,6 +87,15 @@ pub struct RequestSize {
     pub instructions_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_text_characters: Option<u64>,
+}
+
+impl RequestSize {
+    pub(super) fn after_normalize_create(mut self, body: &Value) -> Self {
+        self.top_p_inherited = self
+            .client_top_p_set
+            .map(|sent| !sent && body.get("top_p").is_some());
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,9 +245,20 @@ pub(super) fn measure(body: &Value, total_bytes: usize, path: &str) -> RequestSi
     fn field(body: &Value, key: &str) -> u64 {
         body.get(key).map_or(0, |value| json_bytes(value) as u64)
     }
+    // The Responses listener also accepts legacy Chat and prompt envelopes.
+    let adapted =
+        body["input"].is_null() && (body["messages"].is_array() || body["prompt"].is_string());
+    let native = !adapted
+        && matches!(
+            path,
+            "/responses" | "/v1/responses" | "/v1/chat/completions/v1/responses"
+        )
+        && body.is_object();
     RequestSize {
         client_reasoning: (path.ends_with("/responses") || path.ends_with("/responses/compact"))
             .then(|| super::diagnostics::ReasoningSnapshot::capture(body)),
+        client_top_p_set: native.then(|| body.get("top_p").is_some()),
+        top_p_inherited: native.then_some(false),
         total_bytes: total_bytes as u64,
         input_bytes: field(body, "input"),
         tools_bytes: field(body, "tools"),
@@ -310,5 +334,42 @@ impl SizeBuckets {
             bucket_failure_rate=failures as f64 / requests as f64,
             bucket_mean_attempts=attempts as f64 / requests as f64,
             "[NativeAPI][request_size]");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn top_p_presence_is_only_known_for_native_requests_and_stays_out_of_size_metrics() {
+        let body = json!({"model":"gpt-6.3-astra","input":[{"top_p":0.2}],"top_p":null});
+        let native = measure(&body, 120, "/v1/responses");
+        assert_eq!(native.client_top_p_set, Some(true));
+        assert_eq!(native.top_p_inherited, Some(false));
+        let serialized = serde_json::to_value(native).unwrap();
+        assert!(serialized.get("clientTopPSet").is_none());
+        assert!(serialized.get("topPInherited").is_none());
+
+        let nested = measure(&json!({"input":[{"top_p":0.2}]}), 40, "/responses");
+        assert_eq!(nested.client_top_p_set, Some(false));
+        for path in [
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/responses/compact",
+        ] {
+            let other = measure(&body, 120, path);
+            assert_eq!(
+                (other.client_top_p_set, other.top_p_inherited),
+                (None, None)
+            );
+        }
+        let chat = json!({"messages":[{"role":"user","content":"Hello"}]});
+        let adapted = measure(&chat, 60, "/v1/responses");
+        assert_eq!(
+            (adapted.client_top_p_set, adapted.top_p_inherited),
+            (None, None)
+        );
     }
 }

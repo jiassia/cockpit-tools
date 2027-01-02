@@ -20,6 +20,7 @@ import { pelicanError } from './pelicanUtils';
 import { pelicanPreviewDocument } from './pelicanPreviewDocument';
 import { PelicanReference } from './PelicanReference';
 import { PelicanScore } from './PelicanScore';
+import { CodexTopPObservation } from '../CodexTopPObservation';
 import { PelicanFingerprintCard } from './PelicanFingerprintCard';
 import { pelicanAccountContext } from './pelicanSetupModel';
 
@@ -137,6 +138,7 @@ function PelicanItem({ batch, item, label }: { batch: CodexPelicanBatch; item: C
     </div>}
     {(html || textReply) && <div className="pelican-cell-caption"><span className={`pelican-status pelican-status-${item.status}`}>{t(`pelican.${item.status}`)}</span><span>{elapsed.toFixed(1)}s</span></div>}
     <PelicanScore prompt={batch.prompt} reply={artifact?.rawReply} status={item.status} />
+    <CodexTopPObservation t={t} observation={item.topP} />
     {(tokenLabel || quotaLabel) && <div className="pelican-cell-usage">
       {tokenLabel && <span>{tokenLabel}</span>}
       {quotaLabel && <span>{quotaLabel}</span>}
@@ -156,6 +158,7 @@ function PelicanItem({ batch, item, label }: { batch: CodexPelicanBatch; item: C
         <header className="pelican-detail-header"><h3 id={`pelican-detail-${item.id}`}>{label}</h3><button className="btn btn-secondary" autoFocus onClick={closeDetails}>{t('common.close')}</button></header>
         <div className="pelican-detail-body">
           <PelicanScore prompt={batch.prompt} reply={artifact?.rawReply} status={item.status} />
+          <CodexTopPObservation t={t} observation={item.topP} />
           <div className="pelican-actions pelican-detail-actions">
             {source === 'error' && <span className="pelican-detail-error-label">{t('pelican.viewError')}</span>}
             {source !== 'error' && <button className="btn btn-secondary" disabled={busy || !artifact?.rawReply} onClick={() => { error.clear(); setSource('rawReply'); }}>{t('pelican.rawReply')}</button>}

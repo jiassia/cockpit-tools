@@ -1,0 +1,51 @@
+import React,{useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {mockIPC} from '@tauri-apps/api/mocks';
+import {initI18n} from './i18n';
+import {CodexPelicanHost} from './components/codex/pelican/CodexPelicanHost';
+import {CodexRequestDetailModal} from './components/codex/CodexRequestDetailModal';
+import {useCodexPelicanStore as store} from './stores/useCodexPelicanStore';
+import {useCodexAccountStore as login} from './stores/useCodexAccountStore';
+import {applyDurableUiSnapshot} from './utils/durableUiSettings';
+import {maskSensitiveValue} from './utils/privacy';
+import './App.css';
+const q=new URLSearchParams(location.search || location.hash.slice(1)), mode=q.get('mode'), theme=q.get('theme')||'light', privacy=q.get('private')==='1';
+document.documentElement.dataset.theme=theme;
+localStorage.setItem('app-language',q.get('lang')||'zh-cn');
+applyDurableUiSnapshot({values:{'agtools.privacy_mode_enabled':privacy?'1':'0'}},true);
+const model='gpt-6.3-astra'; const now=Date.now();
+const accounts=['alpha','beta'].map((id,i)=>({id,email:`${id}@example.invalid`,account_id:`account-${id}`,auth_mode:'oauth',plan_type:i?'plus':'pro',tags:[],created_at:0,last_used:0}));
+const sample=(observed,status,source='completed')=>({observed,status,source,reference:status==='conflict'?undefined:1,clientSet:false,inherited:false,upstreamSet:false});
+const drift=sample(.98,'drift'), normal=sample(1,'within_reference'), conflict=sample(.995,'conflict','completed'), zero={...sample(0,'observed','json'),clientSet:true,reference:undefined};
+const slots=[normal,drift,null];
+const examples=[drift,normal,conflict,undefined,zero];
+const fp={verdict:'match',prediction:model,probability:.92,status:'normal',streak:0,limit:3,withReasoning:true,autoExcluded:false};
+const history=(id)=>({items:examples.map((v,i)=>({id:10-i,checkedAt:now-900000*(i+1),status:'normal',model:id==='beta'?'gpt-6.2-sol':model,effort:'high',score:3,fingerprint:fp,topP:v?{reasoning:i===0?normal:v,fingerprint:i===0?slots:[v,null,null]}:undefined})),hasMore:false});
+const samples=slots.map((topP,index)=>({index,status:'completed',lang:'en',topP,expectedCount:310,acceptedCount:310,ttftMs:150,responseModel:model,prompt:'Sequence '+(index+1),rawReply:Array.from({length:310},(_,i)=>i+1).join(', ')}));
+const batch={id:'batch-synthetic',mode:mode==='fingerprint'?'fingerprint':'benchmark',effort:'high',model,revision:1,status:'completed',createdAt:now-5000,finishedAt:now,prompt:'Reply OK',items:[{id:'qa',accountId:'alpha',accountEmail:accounts[0].email,status:'completed',startedAt:now-3900,finishedAt:now,responseModel:model,usage:{input_tokens:5,output_tokens:1,total_tokens:6},topP:drift,fingerprint:mode==='fingerprint'?{samples,claimedModel:model,responseModels:[model],matchVerdict:'match',warnings:[],candidates:[{modelId:model,name:model,family:'GPT',probability:.92,score:1}],phase:'finished',usedOutputs:3,decision:'scored',probability:.92,predictionName:model,predictionId:model}:undefined}]};
+const event={requestId:'resp_demo_a',timestampMs:now,modelId:model,success:true,accountId:'alpha',latencyMs:930,firstResponseMs:200,inputTokens:5,outputTokens:1,totalTokens:6};
+const detail={...event,payloads:[],attempts:examples.map((topP,i)=>({sequence:i+1,accountId:'beta',accountEmail:accounts[1].email,upstreamChatgptAccountId:accounts[1].account_id,modelId:model,responseModel:i===2?null:model,startedAtMs:now,latencyMs:930,status:200,success:true,transport:'http',topP}))};
+window.calls=[]; window.store=store;window.login=login;window.synthetic=accounts;
+mockIPC(async(cmd,args)=>{
+ window.calls.push({cmd,args});
+ switch(cmd){
+ case 'codex_local_access_get_request_detail':return detail;
+ case 'codex_pelican_active':return null;
+ case 'codex_pelican_cleanup_expired':return {deletedCount:0};
+ case 'load_account_group_snapshot':return {data:'[]',revision:0};
+ case 'codex_pelican_monitor_list':return [{accountId:'alpha',model,enabled:true,effort:'high',intervalMinutes:15,nextAt:now+900000,options:{mode:'reasoning',minimumConfidence:75,consecutive:3,notify:false,excludeAutoSwitch:false,pauseApi:false}}];
+ case 'codex_pelican_monitor_history': if (q.has('slow') && args.accountId==='alpha') await new Promise(r=>window.release=r);return history(args.accountId);
+ case 'codex_wakeup_get_state': return {enabled:false,tasks:[],modelPresets:[model,'gpt-6.2-sol'].map(m=>({model:m,id:m,name:m,allowedReasoningEfforts:['medium','high'],defaultReasoningEffort:'medium'}))};
+ case 'codex_pelican_fingerprint_data_status': return {ready:true,calibrated:true,modelCount:2,builtAt:'2026-12-01',supportedModels:q.has('unsupported')?[]:args.models};
+ case 'codex_pelican_artifact': return {rawReply:'OK',fingerprint:{modelCount:2,sampleCount:3,transportProfile:'oauth',upstreamRevision:'demo',detectorSha256:'demo',bankBuiltAt:'2026-12-01',samples:samples.map((s,i)=>i===1?{...s,topP:null}:s)}};
+ case 'codex_pelican_history': return {items:[batch],hasMore:false};
+ case 'codex_pelican_retention_settings':return {days:7};
+ case 'codex_pelican_get':return batch;
+ default: if(cmd.startsWith('plugin:event|')) return 1;throw Error('Unexpected IPC: '+cmd);
+ }
+},{shouldMockEvents:true});
+await initI18n();login.setState({accounts});
+if(mode==='monitor') store.setState({visible:true,view:'monitor',selectedAccountIds:['alpha']});
+if(['fingerprint','reasoning'].includes(mode))store.setState({visible:true,view:'results',batch});
+function App(){const [open,setOpen]=useState(mode==='detail');window.showDetail=()=>setOpen(true);return <><CodexPelicanHost/>{open&&<CodexRequestDetailModal event={event} accounts={accounts} maskAccountText={s=>maskSensitiveValue(s,privacy)} onClose={()=>setOpen(false)}/>}</>}
+createRoot(document.getElementById('root')).render(<App/>);

@@ -60,6 +60,8 @@ pub struct FingerprintSampleSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<crate::modules::codex_top_p::TopPObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -168,6 +170,8 @@ pub struct FingerprintSampleArtifact {
     pub raw_reply: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<crate::modules::codex_top_p::TopPObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

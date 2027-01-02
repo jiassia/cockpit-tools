@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "websocket_top_p_tests.rs"]
+mod top_p_tests;
+
 fn invalid_previous() -> Value {
     json!({"type":"error","status":400,"error":{"type":"invalid_request_error","message":"Invalid `previous_response_id`."}})
 }

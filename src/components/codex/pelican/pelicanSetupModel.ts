@@ -1,10 +1,21 @@
 import { getCodexAccountAlias } from '../../../utils/codexAccountAlias';
 import type { CodexAccountGroup } from '../../../services/codexAccountGroupService';
-import { getCodexPlanBadgePresentation, getCodexQuotaClass, getCodexQuotaWindows, isCodexApiKeyAccount, isCodexWebSessionAccount, type CodexAccount } from '../../../types/codex.ts';
+import {
+  getCodexPlanBadgePresentation, getCodexQuotaClass, getCodexQuotaWindows, isCodexAccountDisplayCache,
+  isCodexApiKeyAccount, isCodexPendingOAuthAccount, isCodexWebSessionAccount, type CodexAccount,
+} from '../../../types/codex.ts';
 import { CODEX_PELICAN_MAX_CONCURRENCY } from '../../../types/codexPelican.ts';
 
 export function eligiblePelicanAccounts(accounts: CodexAccount[]) {
   return accounts.filter(account => !isCodexApiKeyAccount(account) && !isCodexWebSessionAccount(account));
+}
+
+// Compare the login again at confirmation. Never copy account credentials into the test draft.
+export function pelicanReviewIdentity(account?: CodexAccount): string | null {
+  if (!account || !eligiblePelicanAccounts([account]).length || isCodexPendingOAuthAccount(account)
+    || isCodexAccountDisplayCache(account)) return null;
+  return JSON.stringify([account.id, account.created_at, account.email, account.user_id,
+    account.account_id, account.organization_id]);
 }
 
 export function parsePelicanConcurrency(value: string): number | null {

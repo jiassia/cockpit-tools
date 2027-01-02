@@ -3642,6 +3642,25 @@
     "other_group": "Otros modelos"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P del servidor de origen {{value}}",
+      "reference": "Referencia empírica {{value}}",
+      "drift": "Posible pérdida de razonamiento",
+      "conflict": "Datos de respuesta incoherentes",
+      "sample": "Muestra {{index}}",
+      "reasoning": "Razonamiento",
+      "fingerprint": "Huella del modelo",
+      "clientSet": "Definido por el cliente",
+      "inherited": "Heredado del turno anterior",
+      "upstreamSet": "Enviado al servidor de origen",
+      "omitted": "No enviado al servidor de origen",
+      "review": "Abrir la revisión de la huella",
+      "reviewUnavailable": "La cuenta no está disponible o ha cambiado la identidad de inicio de sesión.",
+      "reviewBusy": "Hay una prueba en curso o iniciándose.",
+      "reviewEditing": "Termina de configurar la prueba actual primero.",
+      "reviewCost": "Iniciar una prueba de huella consume parte de la cuota de la cuenta.",
+      "reviewModel": "No se pudo confirmar la compatibilidad del modelo seleccionado. Elige un modelo disponible."
+    },
     "card": {
       "accountId": "ID de cuenta",
       "profile": "Datos de la cuenta",

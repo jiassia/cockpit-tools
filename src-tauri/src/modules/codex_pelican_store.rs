@@ -422,3 +422,103 @@ pub(super) async fn delete(batch_id: String) -> Result<(), String> {
     })
     .await
 }
+
+#[cfg(test)]
+#[test]
+fn top_p_manual_snapshot_survives_reopen_and_resets_on_retry() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    initialize(dir.path()).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut batch: Batch = serde_json::from_value(json!({
+        "id":id, "revision":1, "createdAt":0, "status":"completed",
+        "prompt":"", "model":"gpt-6.3-astra", "effort":"high", "concurrency":1,
+        "transport":"direct-chat", "deliveryInstructions":"",
+        "items":[{"id":"sample","accountId":"fixture","accountEmail":"fixture@example.invalid",
+                  "status":"failed","hasHtml":false}]
+    }))
+    .unwrap();
+    assert!(json!(&batch.items[0]).get("topP").is_none());
+    let value = json!({"observed":0.98,"source":"completed","status":"observed"});
+    batch.items[0].top_p = Some(serde_json::from_value(value.clone()).unwrap());
+    save_at(dir.path(), &batch).unwrap();
+    let mut loaded = read_at(dir.path(), &id).unwrap();
+    assert_eq!(json!(&loaded.items[0])["topP"], value);
+    super::prepare_item_retry(&mut loaded, "sample").unwrap();
+    save_at(dir.path(), &loaded).unwrap();
+    assert!(read_at(dir.path(), &id).unwrap().items[0].top_p.is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn top_p_stale_fingerprint_artifact_cannot_override_a_retry() {
+    use super::{
+        FingerprintArtifact, FingerprintSampleArtifact, FingerprintSampleSummary,
+        FingerprintSummary,
+    };
+    use serde_json::json;
+    let Some(_root) = crate::modules::account_storage_tests::isolated_data(concat!(
+        module_path!(),
+        "::top_p_stale_fingerprint_artifact_cannot_override_a_retry"
+    )) else {
+        return;
+    };
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let item_id = uuid::Uuid::new_v4().to_string();
+    let mut batch: Batch = serde_json::from_value(json!({
+        "id":batch_id, "revision":1, "createdAt":0, "status":"cancelled", "mode":"fingerprint",
+        "prompt":"", "model":"gpt-6.3-astra", "effort":"high", "concurrency":1,
+        "transport":"direct-chat", "deliveryInstructions":"",
+        "items":[{"id":item_id,"accountId":"fixture","accountEmail":"fixture@example.invalid",
+                  "status":"cancelled","hasHtml":false}]
+    }))
+    .unwrap();
+    let top_p = Some(
+        serde_json::from_value(json!({
+            "observed":0.98, "source":"completed", "status":"drift", "reference":1.0
+        }))
+        .unwrap(),
+    );
+    batch.items[0].fingerprint = Some(FingerprintSummary {
+        samples: vec![FingerprintSampleSummary {
+            status: "completed".into(),
+            top_p,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    save(batch.clone()).await.unwrap();
+    save_artifact(
+        batch_id.clone(),
+        item_id.clone(),
+        Artifact {
+            raw_reply: String::new(),
+            html: None,
+            fingerprint: Some(FingerprintArtifact {
+                samples: vec![FingerprintSampleArtifact {
+                    top_p,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let read = || super::artifact(batch_id.clone(), item_id.clone());
+    assert_eq!(
+        read().await.unwrap().fingerprint.unwrap().samples[0].top_p,
+        top_p
+    );
+
+    // A retry publishes a fresh summary before its asynchronous artifact reset finishes.
+    super::prepare_item_retry(&mut batch, &item_id).unwrap();
+    let sample = &mut batch.items[0].fingerprint.as_mut().unwrap().samples[0];
+    sample.status = "failed".into();
+    sample.top_p = None;
+    batch.items[0].status = "failed".into();
+    save(batch).await.unwrap();
+    assert!(read().await.unwrap().fingerprint.unwrap().samples[0]
+        .top_p
+        .is_none());
+}

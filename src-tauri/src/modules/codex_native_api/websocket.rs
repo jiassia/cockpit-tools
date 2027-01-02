@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::protocol::Message as UpstreamMessage;
 use super::{
     contract::{Caller, ExecutionPolicy, ServiceError},
     events::ResponseObservation,
-    lifecycle::{stopping_error, RequestTracker},
+    lifecycle::{stopping_error, RequestTracker, TopPWire},
     mapping::{self, Prepared},
     server::AppState,
 };
@@ -366,6 +366,7 @@ async fn run(
                                         }
                                         Err(error) => return Err(error),
                                     };
+                                    let request_size = request_size.after_normalize_create(&body);
                                     if let Some(waiting) = steering.waiting() {
                                         if body["previous_response_id"].as_str() != Some(waiting) {
                                             let error = ServiceError::new(409, "steer_continuation_required", "Continue the response waiting for required input before starting another turn");
@@ -607,6 +608,7 @@ async fn run(
                                                 prepared.multi_agent_context.inherit_plaintext(&previous_multi_agent_context);
                                             }
                                             let reasoning = ReasoningSnapshot::capture(&wire_body);
+                                            let top_p = TopPWire::capture(&prepared, &wire_body);
                                             let wire_text = wire_body.to_string();
                                             if wire_text.len() > context_seed::MESSAGE_BYTES
                                                 && context_seed::eligible(&prepared, &wire_body) {
@@ -630,18 +632,18 @@ async fn run(
                                                 match plan {
                                                     Ok(Some(plan)) => {
                                                         reused_seed = Some((body, Ok(plan)));
-                                                        reused_wire = Some((wire_headers, String::new(), reasoning));
+                                                        reused_wire = Some((wire_headers, String::new(), reasoning, top_p));
                                                     }
-                                                    Ok(None) => reused_wire = Some((wire_headers, body.to_string(), reasoning)),
+                                                    Ok(None) => reused_wire = Some((wire_headers, body.to_string(), reasoning, top_p)),
                                                     Err(error) => {
                                                         // An indivisible tool group or image may
                                                         // exceed the budget; use full HTTP replay.
                                                         reused_seed = Some((body, Err(error)));
-                                                        reused_wire = Some((wire_headers, String::new(), reasoning));
+                                                        reused_wire = Some((wire_headers, String::new(), reasoning, top_p));
                                                     }
                                                 }
                                             } else {
-                                                reused_wire = Some((wire_headers, wire_text, reasoning));
+                                                reused_wire = Some((wire_headers, wire_text, reasoning, top_p));
                                             }
                                         }
                                     } else if let Err(error) = prepared.execution.run(super::reasoning_policy::check_dispatch_with_parent(
@@ -695,7 +697,7 @@ async fn run(
                                         reused_hold_deadline = tokio::time::Instant::now();
                                     } else {
                                         reused_turn = true;
-                                        let (wire_headers, mut wire_text, mut reasoning) = reused_wire.ok_or_else(|| ServiceError::new(500, "websocket_transport_unavailable", "WebSocket frame is unavailable"))?;
+                                        let (wire_headers, mut wire_text, mut reasoning, mut top_p) = reused_wire.ok_or_else(|| ServiceError::new(500, "websocket_transport_unavailable", "WebSocket frame is unavailable"))?;
                                         let sink = upstream_sink.as_mut().ok_or_else(|| ServiceError::new(500, "websocket_transport_unavailable", "Upstream transport is unavailable"))?;
                                         history.begin(&prepared);
                                         let mut seeded_bytes = 0;
@@ -721,6 +723,7 @@ async fn run(
                                                         "[NativeAPI][websocket] bootstrap=segmented_append");
                                                     let final_body = plan.final_body(&body, &seed.previous_id);
                                                     reasoning = ReasoningSnapshot::capture(&final_body);
+                                                    top_p = TopPWire::capture(&prepared, &final_body);
                                                     wire_text = final_body.to_string();
                                                     seeded_bytes = seed.bytes;
                                                 }
@@ -828,6 +831,7 @@ async fn run(
                                             if let Some(identity) = &connection_identity { tracker.upstream_identity(identity.diagnostic.clone()); }
                                             tracker.upstream_request_bytes(seeded_bytes.saturating_add(wire_text.len()));
                                             tracker.upstream_reasoning(reasoning);
+                                            tracker.upstream_top_p(&prepared.route, top_p);
                                             tracker.payload("upstream_request", "websocket", &wire_headers, &wire_text);
                                             sink.send(UpstreamMessage::Text(wire_text.into())).await
                                         }).await;
@@ -1230,6 +1234,11 @@ async fn run(
                                     "[NativeAPI][recovery] request_id={} downstream=websocket upstream={} category=overload",
                                     tracker.diagnostic_request_id(),
                                     if upstream_local { "local" } else if upstream_http { "http" } else { "websocket" });
+                            }
+                            // A created frame can be held and flushed separately from
+                            // the terminal. Observe it once, before buffering or repair.
+                            if active && !upstream_local && !observation.terminal {
+                                tracker.observe_top_p_websocket_event(&event, &completed_ids);
                             }
                             if !probe_reused { tracker.overload.recovered(); }
                             if probe_reused {
@@ -1917,6 +1926,7 @@ async fn open_response(
         } else { 0 };
         let wire_text = wire_body.to_string();
         tracker.upstream_reasoning(ReasoningSnapshot::capture(&wire_body));
+        tracker.upstream_top_p(&prepared.route, TopPWire::capture(prepared, &wire_body));
         tracker.upstream_request_bytes(seeded_bytes.saturating_add(wire_text.len()));
         tracker.payload("upstream_request", "websocket", &wire_headers, &wire_text);
         let initial = async {
@@ -2712,7 +2722,11 @@ async fn next_create(
         match next {
             Some(Ok(Message::Text(text))) => {
                 let parsed = super::request_body::websocket_json_measured(state, text).await;
-                match parsed.and_then(|(body, size)| protocol::normalize_create(body, previous, last_response).map(|body| (body, size))) {
+                match parsed.and_then(|(body, size)| {
+                    let body = protocol::normalize_create(body, previous, last_response)?;
+                    let size = size.after_normalize_create(&body);
+                    Ok((body, size))
+                }) {
                     Ok(body) => return Ok(body),
                     Err(error) if error.status == 400 => {
                         timed_client_until(

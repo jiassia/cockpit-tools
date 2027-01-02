@@ -498,6 +498,7 @@ export interface CodexRequestReasoning {
 }
 
 export interface CodexLocalAccessRequestAttempt {
+  topP?: import('./codexTopP').TopPObservation | null;
   clientOutcome?: { status: number; code: string; localRejection: boolean } | null;
   accountQuotaNote?: string;
   clientReasoning?: CodexRequestReasoning | null;

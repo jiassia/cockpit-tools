@@ -3642,6 +3642,25 @@
     "other_group": "Diğer modeller"
   },
   "codex": {
+    "topP": {
+      "observed": "Üst sunucunun Top P değeri {{value}}",
+      "reference": "Deneysel referans değeri {{value}}",
+      "drift": "Olası akıl yürütme düşüşü",
+      "conflict": "Yanıt verileri tutarsız",
+      "sample": "Örnek {{index}}",
+      "reasoning": "Akıl yürütme sorusu",
+      "fingerprint": "Model parmak izi",
+      "clientSet": "İstemci belirledi",
+      "inherited": "Önceki turdan devralındı",
+      "upstreamSet": "Üst sunucuya gönderildi",
+      "omitted": "Üst sunucuya gönderilmedi",
+      "review": "Parmak izi kontrolünü aç",
+      "reviewUnavailable": "Hesap kullanılamıyor veya oturum açma kimliği değişti.",
+      "reviewBusy": "Bir test başlatılıyor veya zaten çalışıyor.",
+      "reviewEditing": "Önce mevcut testin ayarlarını tamamlayın.",
+      "reviewCost": "Parmak izi testi başlatmak hesap kotasından düşer.",
+      "reviewModel": "Seçilen modelin desteklendiği doğrulanamadı. Kullanılabilir bir model seçin."
+    },
     "card": {
       "accountId": "Hesap kimliği",
       "profile": "Hesap bilgileri",

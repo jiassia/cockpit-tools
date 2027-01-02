@@ -114,6 +114,8 @@ pub struct Item {
     pub usage: Option<serde_json::Value>,
     pub response_id: Option<String>,
     pub response_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<crate::modules::codex_top_p::TopPObservation>,
     pub quota: Option<QuotaUsage>,
 }
 
@@ -379,6 +381,7 @@ pub async fn start(app: AppHandle, mut request: StartRequest) -> Result<Batch, S
                 usage: None,
                 response_id: None,
                 response_model: None,
+                top_p: None,
                 quota: None,
             })
             .collect(),
@@ -584,6 +587,7 @@ fn prepare_item_retry(batch: &mut Batch, item_id: &str) -> Result<usize, String>
     item.usage = None;
     item.response_id = None;
     item.response_model = None;
+    item.top_p = None;
     item.quota = None;
     Ok(index)
 }
@@ -661,10 +665,25 @@ pub async fn clear_all() -> Result<CleanupSummary, String> {
 
 pub async fn artifact(batch_id: String, item_id: String) -> Result<Artifact, String> {
     let batch = get(batch_id.clone()).await?;
-    if !batch.items.iter().any(|item| item.id == item_id) {
+    let Some(item) = batch.items.iter().find(|item| item.id == item_id) else {
         return Err("pelican.error.artifactMissing".into());
+    };
+    let mut artifact = store::artifact(batch_id, item_id).await?;
+    if let Some(details) = &mut artifact.fingerprint {
+        // Retries reuse the path. The new summary can precede the asynchronous
+        // file reset or survive a failed write, so only expose matching observations.
+        for sample in &mut details.samples {
+            let current = item
+                .fingerprint
+                .as_ref()
+                .and_then(|fp| fp.samples.iter().find(|s| s.index == sample.index))
+                .and_then(|s| s.top_p);
+            if sample.top_p != current {
+                sample.top_p = None;
+            }
+        }
     }
-    store::artifact(batch_id, item_id).await
+    Ok(artifact)
 }
 
 pub async fn cancel(batch_id: String) -> Result<Batch, String> {
@@ -1034,6 +1053,7 @@ async fn run_item(job: Arc<ActiveBatch>, semaphore: Arc<Semaphore>, index: usize
                 item.usage = output.usage;
                 item.response_id = output.response_id;
                 item.response_model = output.response_model;
+                item.top_p = output.top_p;
             }
             Err(error) => {
                 item.status = if cancelled { "cancelled" } else { "failed" }.into();

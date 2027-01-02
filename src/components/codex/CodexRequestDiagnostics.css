@@ -1,3 +1,5 @@
+@import './CodexTopPObservation.css';
+
 .codex-request-payload-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 .codex-request-payload-row > strong { font-size: 13px; }
 .codex-request-payload-row .single-select-dropdown { width: 128px; max-width: 100%; }
@@ -47,6 +49,8 @@
 .codex-request-attempts li { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 12px; }
 .codex-request-attempt-number { display: grid; place-items: center; flex-shrink: 0; width: 24px; height: 24px; margin-top: 1px; border-radius: 7px; background: var(--bg-tertiary); color: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
 .codex-request-attempt-content { flex: 1; min-width: 0; }
+.codex-request-attempt-content .codex-top-p { margin-top: 8px; }
+.codex-request-attempt-content .codex-top-p-review { white-space: normal; overflow-wrap: anywhere; max-width: 100%; height: auto; }
 .codex-request-attempt-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .codex-request-attempt-heading > strong { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
 .codex-request-attempt-status { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border-radius: 6px; font-size: 11px; line-height: 1.4; }

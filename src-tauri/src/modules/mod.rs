@@ -168,6 +168,7 @@ pub mod codex_speed;
 pub(crate) mod codex_model_catalog_capabilities;
 pub mod codex_ssh;
 pub mod codex_thread_sync;
+pub(crate) mod codex_top_p;
 pub mod codex_wakeup;
 pub mod codex_wakeup_scheduler;
 pub mod codex_wakeup_confirmation;

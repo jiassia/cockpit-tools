@@ -3642,6 +3642,25 @@
     "other_group": "Mô hình khác"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P từ máy chủ nguồn {{value}}",
+      "reference": "Giá trị tham khảo thực nghiệm {{value}}",
+      "drift": "Nghi suy giảm suy luận",
+      "conflict": "Dữ liệu phản hồi không nhất quán",
+      "sample": "Mẫu {{index}}",
+      "reasoning": "Câu hỏi suy luận",
+      "fingerprint": "Dấu vân tay mô hình",
+      "clientSet": "Do máy khách đặt",
+      "inherited": "Kế thừa từ lượt trước",
+      "upstreamSet": "Đã gửi đến máy chủ nguồn",
+      "omitted": "Không gửi đến máy chủ nguồn",
+      "review": "Mở phần kiểm tra lại dấu vân tay",
+      "reviewUnavailable": "Tài khoản không khả dụng hoặc danh tính đăng nhập đã thay đổi.",
+      "reviewBusy": "Một bài kiểm tra đang khởi động hoặc đang chạy.",
+      "reviewEditing": "Hãy hoàn tất việc thiết lập bài kiểm tra hiện tại trước.",
+      "reviewCost": "Việc bắt đầu kiểm tra dấu vân tay sẽ tiêu tốn hạn mức của tài khoản.",
+      "reviewModel": "Không thể xác nhận mô hình đã chọn có được hỗ trợ hay không. Hãy chọn một mô hình khả dụng."
+    },
     "card": {
       "accountId": "ID tài khoản",
       "profile": "Thông tin tài khoản",

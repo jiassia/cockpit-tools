@@ -8,6 +8,8 @@ use std::{
 
 use tokio::sync::{oneshot, watch, Notify, OwnedSemaphorePermit};
 
+use crate::modules::codex_top_p::{TopPCollector, TopPContext};
+
 use super::{
     contract::{Caller, Host, RequestReport, Route, ServiceError},
     diagnostics::{DiagnosticAttempt, DiagnosticContext, DiagnosticPayload},
@@ -86,6 +88,7 @@ pub(super) struct RequestTracker {
     pub(super) upstream_header_status: Option<u16>,
     pub(super) opencode_go_session: Option<axum::http::HeaderValue>,
     request_size: Option<super::diagnostics::RequestSize>,
+    top_p: Option<Box<AttemptTopP>>,
     pending_overload_retry: Option<super::diagnostics::OverloadRetry>,
     overload_response_seen: bool,
     overload_attempt_number: usize,
@@ -116,6 +119,77 @@ pub(super) struct RequestTracker {
     rebuild_abort: Option<Arc<AtomicBool>>,
     quota_account: Option<String>,
     quota_started: Instant,
+}
+
+/// Kept with the final serialized body, including a frozen HTTP retry.
+#[derive(Clone, Copy)]
+pub(super) struct TopPWire {
+    supplied: bool,
+    model_matches_route: bool,
+}
+
+impl TopPWire {
+    pub(super) fn capture(
+        prepared: &super::mapping::Prepared,
+        body: &serde_json::Value,
+    ) -> Option<Self> {
+        if prepared.route.wire_api != super::contract::WireApi::Responses
+            || prepared.compact
+            || prepared.image_route_request.is_some()
+            || prepared.source_body["generate"] == false
+            || body["generate"] == false
+            || super::anthropic_compact::triggered(body)
+            || prepared.summary_request
+        {
+            return None;
+        }
+        Some(Self {
+            supplied: body.get("top_p").is_some(),
+            model_matches_route: body["model"].as_str() == Some(prepared.route.model.as_str()),
+        })
+    }
+}
+
+#[derive(Default)]
+struct AttemptTopP {
+    context: TopPContext,
+    collector: TopPCollector,
+    json_received: bool,
+}
+
+impl AttemptTopP {
+    fn json(&mut self, response: &serde_json::Value) {
+        // The HTTP-to-WebSocket bridge will emit local events even when the
+        // original JSON could not establish a successful generation.
+        self.json_received = true;
+        if response.get("response").is_none() && super::events::completed_response(response) {
+            self.collector.json(response);
+        }
+    }
+
+    fn event(&mut self, event: &serde_json::Value) {
+        use super::events::{completed_response, response_terminal_kind};
+
+        if self.json_received {
+            return;
+        }
+        let Some(kind @ ("response.created" | "response.completed" | "response.done")) =
+            event["type"].as_str()
+        else {
+            return;
+        };
+        let Some(response) = event.get("response") else {
+            return;
+        };
+        if kind == "response.created" {
+            if response_terminal_kind(event).is_some() {
+                return;
+            }
+        } else if response_terminal_kind(event) != Some(kind) || !completed_response(event) {
+            return;
+        }
+        self.collector.observe(kind, response);
+    }
 }
 
 /// A selected candidate is not an upstream attempt until its transport starts.
@@ -242,6 +316,7 @@ impl RequestTracker {
             upstream_header_status: None,
             opencode_go_session: None,
             request_size: None,
+            top_p: None,
             pending_overload_retry: None,
             overload_response_seen: false,
             overload_attempt_number: 0,
@@ -298,6 +373,7 @@ impl RequestTracker {
         self.upstream_header_status = None;
         self.opencode_go_session = None;
         self.request_size = None;
+        self.top_p = None;
         self.pending_overload_retry = None;
         self.overload_response_seen = false;
         self.overload_attempt_number = 0;
@@ -480,6 +556,7 @@ impl RequestTracker {
         if self.dispatch_open {
             return;
         }
+        self.top_p = None;
         if let Some(d) = &mut self.delivery { d.enter(super::delivery::Stage::Opening); }
         self.stream_recovery = None;
         // Keep diagnostics bounded even when the opt-in recovery keeps running.
@@ -618,6 +695,7 @@ impl RequestTracker {
         if self.dispatch_count == 1 {
             self.stream_recovery = super::stream_recovery::Candidate::capture(
                 prepared, body, request, super::diagnostics::ReasoningSnapshot::capture(body),
+                TopPWire::capture(prepared, body),
             );
         }
     }
@@ -744,6 +822,7 @@ impl RequestTracker {
             return false;
         };
         self.dispatch_open = false;
+        self.top_p = None;
         self.dispatch_count = self.dispatch_count.saturating_sub(1);
         self.report = checkpoint.report;
         self.installation_profile = checkpoint.installation_profile;
@@ -946,6 +1025,37 @@ impl RequestTracker {
         }
     }
 
+    pub(super) fn upstream_top_p(&mut self, route: &Route, wire: Option<TopPWire>) {
+        if !self.dispatch_open {
+            return;
+        }
+        let Some(wire) = wire else { return };
+        let Some(attempt) = self
+            .diagnostics
+            .as_ref()
+            .and_then(|ctx| ctx.attempts.last())
+        else {
+            return;
+        };
+        let size = attempt.request_size.as_ref();
+        let official = route.official_top_p_source();
+        #[cfg(test)]
+        let official = official
+            || (self.host.top_p_official_fixture() && (route.chatgpt || route.chatgpt_plan));
+        self.top_p = Some(Box::new(AttemptTopP {
+            context: TopPContext {
+                client_set: size.and_then(|size| size.client_top_p_set),
+                inherited: size.and_then(|size| size.top_p_inherited),
+                upstream_set: Some(wire.supplied),
+                official: official
+                    && wire.model_matches_route
+                    && (attempt.transport != "websocket" || route.websocket_endpoint.is_none()),
+                model: route.model.clone(),
+            },
+            ..Default::default()
+        }));
+    }
+
     pub(super) fn upstream_request_bytes(&mut self, bytes: usize) {
         self.network_recovery.observe_request_bytes(bytes as u64);
         if let Some(attempt) = self.diagnostics.as_mut().and_then(|context| context.attempts.last_mut()) {
@@ -1012,6 +1122,7 @@ impl RequestTracker {
         }
         self.dispatch_open = false;
         self.dispatch_checkpoint = None;
+        let top_p = self.top_p.take();
         if let Some(report) = &mut self.report {
             report.status = status;
             report.success = success;
@@ -1021,6 +1132,13 @@ impl RequestTracker {
             if let Some(attempt) = context.attempts.last_mut().filter(|v| v.status.is_none()) {
                 attempt.status = Some(status);
                 attempt.success = success;
+                if success {
+                    attempt.top_p = top_p.and_then(|sample| {
+                        sample
+                            .collector
+                            .finish(&sample.context, attempt.response_model.as_deref())
+                    });
+                }
                 attempt.latency_ms = chrono::Utc::now()
                     .timestamp_millis()
                     .saturating_sub(attempt.started_at_ms)
@@ -1405,6 +1523,43 @@ impl RequestTracker {
         }
     }
 
+    pub(super) fn observe_top_p_json(&mut self, response: &serde_json::Value) {
+        if let Some(sample) = &mut self.top_p {
+            sample.json(response);
+        }
+    }
+
+    pub(super) fn observe_top_p_event(&mut self, event: &serde_json::Value) {
+        if let Some(sample) = &mut self.top_p {
+            sample.event(event);
+        }
+    }
+
+    pub(super) fn observe_top_p_websocket_event(
+        &mut self,
+        event: &serde_json::Value,
+        completed_ids: &std::collections::VecDeque<String>,
+    ) {
+        let Some(sample) = &mut self.top_p else {
+            return;
+        };
+        if event["response"]["id"]
+            .as_str()
+            .is_some_and(|id| completed_ids.iter().any(|completed| completed == id))
+        {
+            // A late terminal can arrive after the next create was sent. The
+            // HTTP bridge may already have observed its original JSON root.
+            if matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.done")
+            ) {
+                self.top_p = None;
+            }
+            return;
+        }
+        sample.event(event);
+    }
+
     pub(super) fn record_response_model(&mut self, route: &Route, event: &serde_json::Value) {
         use super::events::{completed_response, response_terminal_kind};
 
@@ -1746,6 +1901,9 @@ async fn settle_downstream(
         }
         if let Some(context) = diagnostics.as_mut() {
             context.failure_phase = Some("downstream".into());
+            if let Some(attempt) = context.attempts.last_mut() {
+                attempt.top_p = None;
+            }
         }
     }
     let finished = Instant::now();
@@ -1774,4 +1932,50 @@ pub(super) fn stopping_error() -> ServiceError {
         "service_stopping",
         "The API service is stopping; retry after switching completes",
     )
+}
+
+#[cfg(test)]
+mod top_p_tests {
+    use super::*;
+    use crate::modules::codex_top_p::{TopPSource, TopPStatus};
+    use serde_json::json;
+
+    fn attempt() -> AttemptTopP {
+        AttemptTopP {
+            context: TopPContext::direct(&json!({"model":"gpt-6.3-astra"}), true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn top_p_upstream_json_precedes_synthetic_websocket_events() {
+        let mut sample = attempt();
+        sample.json(&json!({"status":"completed","id":"r","top_p":0.98}));
+        sample.event(&json!({"type":"response.created","response":{"id":"r","top_p":0.3}}));
+        sample.event(&json!({"type":"response.completed","response":{"status":"completed","id":"r","top_p":0.3}}));
+        let value = sample.collector.finish(&sample.context, None).unwrap();
+        assert_eq!(value.source, TopPSource::Json);
+        assert_eq!(value.observed, 0.98);
+        assert_eq!(value.status, TopPStatus::Drift);
+
+        let mut invalid = attempt();
+        invalid.json(&json!({"id":"r","status":"in_progress"}));
+        invalid.event(&json!({"type":"response.completed","response":{"status":"completed","id":"r","top_p":0.3}}));
+        assert!(invalid.collector.finish(&invalid.context, None).is_none());
+    }
+
+    #[test]
+    fn top_p_ignores_unrecognized_frames_and_requires_a_valid_terminal() {
+        let mut sample = attempt();
+        sample
+            .event(&json!({"type":"response.output_text.delta","response":{"id":"r","top_p":0.3}}));
+        sample.event(&json!({"type":"response.completed","response":{"id":"r","status":"failed","top_p":0.4}}));
+        sample.event(
+            &json!({"type":"response.completed","response":{"status":"completed","top_p":0.5}}),
+        );
+        sample
+            .event(&json!({"type":"response.completed","id":"r","status":"completed","top_p":0.6}));
+        sample.event(&json!({"type":"response.done","response":{"id":"r","status":"completed"}}));
+        assert!(sample.collector.finish(&sample.context, None).is_none());
+    }
 }

@@ -27,6 +27,7 @@ mod continuation_tests;
 
 #[derive(Clone)]
 enum Behavior {
+    ScriptedTurns(Vec<Vec<Value>>),
     Continuation { error: Value, delayed: bool, business: Option<Value>, always: bool },
     RoutingHintToolContinuation { allow_initial_previous: bool },
     QuotaGate { metadata: bool, business: Option<Value>, reused: bool, wait_interrupt: bool },
@@ -81,6 +82,29 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
         let Some(Ok(Message::Text(request))) = socket.recv().await else { return; };
         let body: Value = serde_json::from_str(request.as_str()).unwrap();
         state.requests.lock().unwrap().push((headers.clone(), body.clone()));
+        if let Behavior::ScriptedTurns(turns) = &state.behavior {
+            loop {
+                let index = state.requests.lock().unwrap().len() - 1;
+                let Some(events) = turns.get(index) else { return };
+                for event in events {
+                    if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                        return;
+                    }
+                }
+                loop {
+                    match socket.recv().await {
+                        Some(Ok(Message::Text(text))) => {
+                            let body = serde_json::from_str(text.as_str()).unwrap();
+                            state.requests.lock().unwrap().push((headers.clone(), body));
+                            break;
+                        }
+                        Some(Ok(Message::Ping(data))) => { let _ = socket.send(Message::Pong(data)).await; }
+                        Some(Ok(Message::Pong(_))) => {}
+                        _ => return,
+                    }
+                }
+            }
+        }
         if matches!(state.behavior, Behavior::Continuation { .. }) {
             continuation_tests::serve(&state, &headers, &mut socket, body).await;
             return;
@@ -337,6 +361,10 @@ struct RetryHost {
 }
 
 impl Host for RetryHost {
+    fn top_p_official_fixture(&self) -> bool {
+        true
+    }
+
     fn authorize<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Caller, ServiceError>> {
         Box::pin(async {
             Ok(Caller {
@@ -1260,7 +1288,7 @@ async fn switch_notice_websocket_uses_distinct_item_before_terminal() {
 #[tokio::test]
 async fn reasoning_only_websocket_preserves_usage_and_never_replays() {
     let event = json!({"type":"response.completed","response":{
-        "id":"resp_empty","status":"completed","output":[{"type":"reasoning","summary":[]}],
+        "id":"resp_empty","status":"completed","top_p":0.98,"output":[{"type":"reasoning","summary":[]}],
         "usage":{"input_tokens":3,"output_tokens":14,"total_tokens":17}
     }});
     let fixture = Fixture::start(Behavior::FirstError(event),policy(),false).await;
@@ -1274,5 +1302,8 @@ async fn reasoning_only_websocket_preserves_usage_and_never_replays() {
     fixture.finish().await;
     let reports = host.reports.lock().unwrap();
     assert!(!reports[0].success);
+    assert!(reports[0].diagnostics.as_ref().unwrap().attempts[0]
+        .top_p
+        .is_none());
     assert_eq!(reports[0].usage.as_ref().unwrap()["output_tokens"],14);
 }

@@ -34,6 +34,7 @@ pub(super) struct Prepared {
     pub source_headers: HeaderMap,
     pub image_route_request: Option<ImageRouteRequest>,
     pub compact: bool,
+    pub summary_request: bool,
     pub grok_context: Option<super::grok_wire::Context>,
     pub plan_tools_context: Option<super::chatgpt_plan_tools::Context>,
     pub multi_agent_policy: super::contract::MultiAgentPolicy,
@@ -793,6 +794,9 @@ async fn finalize(
             "No untried account is available",
         ));
     }
+    // Keep the original turn classification across rewrites and retries.
+    // The identity inspector has already decoded the client's tool metadata.
+    let summary_request = context.is_summary_request(&body);
     let logical_source = body.clone();
     let logical_headers = incoming.clone();
     let mut official_plan = None;
@@ -976,6 +980,7 @@ async fn finalize(
         source_headers,
         image_route_request,
         compact,
+        summary_request,
         grok_context: None,
         plan_tools_context: None,
         multi_agent_policy,

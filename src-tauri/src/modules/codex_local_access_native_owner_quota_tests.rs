@@ -1052,6 +1052,10 @@ impl OwnerQuotaHttpHost {
 }
 
 impl native_contract::Host for OwnerQuotaHttpHost {
+    fn top_p_official_fixture(&self) -> bool {
+        true
+    }
+
     fn thread_choice_removed<'a>(
         &'a self, caller: &'a native_contract::Caller, account: &'a str,
     ) -> futures_util::future::BoxFuture<'a, Result<bool, native_contract::ServiceError>> {
@@ -1170,6 +1174,14 @@ struct OwnerQuotaHttp {
 }
 
 async fn start_owner_quota_http(root: &Path, bridge: NativeHostBridge) -> OwnerQuotaHttp {
+    start_owner_quota_http_with_replies(root, bridge, Vec::new()).await
+}
+
+async fn start_owner_quota_http_with_replies(
+    root: &Path,
+    bridge: NativeHostBridge,
+    replies: Vec<axum::response::Response>,
+) -> OwnerQuotaHttp {
     use axum::{body::Body, routing::post, Json, Router};
 
     // A successful turn needs a visible answer alongside the encrypted reasoning.
@@ -1184,11 +1196,13 @@ async fn start_owner_quota_http(root: &Path, bridge: NativeHostBridge) -> OwnerQ
     let upstream_response = post({
         let calls = calls.clone();
         let first_output = first_output.clone();
+        let replies = Arc::new(Mutex::new(replies.into_iter()));
         move |axum::extract::Path(account): axum::extract::Path<String>,
               axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
               Json(body): Json<Value>| {
             let calls = calls.clone();
             let first_output = first_output.clone();
+            let replies = replies.clone();
             async move {
                 let compaction = uri.path().ends_with("/compact");
                 let unsupported = account == "pool-b" && body["reasoning"]["effort"] == "disabled";
@@ -1197,6 +1211,9 @@ async fn start_owner_quota_http(root: &Path, bridge: NativeHostBridge) -> OwnerQ
                     calls.push((account, body, compaction));
                     calls.len()
                 };
+                if let Some(reply) = replies.lock().unwrap().next() {
+                    return reply;
+                }
                 if unsupported {
                     return axum::response::IntoResponse::into_response((
                         axum::http::StatusCode::BAD_REQUEST,
@@ -1595,6 +1612,9 @@ async fn owner_quota_http_compact_retains_verified_binding_recovery() {
 
 #[path = "codex_local_access_session_affinity_tests.rs"]
 mod native_session_affinity_tests;
+
+#[path = "codex_local_access_top_p_tests.rs"]
+mod top_p_tests;
 
 #[tokio::test]
 async fn conversation_choice_overrides_affinity_only_for_its_thread_and_rebuilds_history() {

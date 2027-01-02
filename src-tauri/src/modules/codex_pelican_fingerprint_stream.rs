@@ -1,4 +1,5 @@
 //! Independent Dubias decoder. Only a sealed number sequence can survive a broken stream.
+use crate::modules::codex_top_p::{TopPCollector, TopPContext, TopPObservation};
 use crate::modules::dubias_core::{minimum_numbers, parse_numbers, NumberCounter};
 use regex::Regex;
 use serde_json::Value;
@@ -20,6 +21,7 @@ pub(super) struct Reply {
     pub accepted_text: String,
     pub count: usize,
     pub model: Option<String>,
+    pub top_p: Option<TopPObservation>,
     pub id: Option<String>,
     pub usage: Option<Value>,
     pub ttft: Option<u64>,
@@ -154,6 +156,7 @@ struct Decoder {
     api: Api,
     expected: Option<usize>,
     reply: Reply,
+    top_p: TopPCollector,
     meter: Meter,
     numbers: NumberCounter,
     finish: String,
@@ -186,6 +189,7 @@ impl Decoder {
             api,
             expected,
             reply: Reply::default(),
+            top_p: TopPCollector::default(),
             meter: Meter::default(),
             numbers: Default::default(),
             finish: String::new(),
@@ -351,6 +355,13 @@ impl Decoder {
                         detail(resp).unwrap_or(kind)
                     ));
                 }
+                if self.expected.is_some() {
+                    if json {
+                        self.top_p.json(resp);
+                    } else if matches!(kind, "response.created" | "response.completed") {
+                        self.top_p.observe(kind, resp);
+                    }
+                }
                 if kind == "response.output_text.delta" {
                     self.append(d["delta"].as_str().unwrap_or(""), ms);
                 }
@@ -396,7 +407,14 @@ impl Decoder {
             ),
         }
     }
-    fn finish(mut self, result: Result<(), String>, key: &str) -> Reply {
+    fn finish(
+        mut self,
+        result: Result<(), String>,
+        key: &str,
+        context: Option<&TopPContext>,
+    ) -> Reply {
+        // A sealed sequence remains scorable on a broken stream. Its metadata does not.
+        let completed = result.is_ok() && self.terminal && self.finish == "completed";
         if self.sealed.is_none() {
             let result = result.and_then(|_| {
                 let Some(expected) = self.expected else {
@@ -428,6 +446,10 @@ impl Decoder {
         self.meter.finish(&mut self.reply);
         if self.sealed.is_some() {
             self.reply.raw.truncate(self.sealed_len);
+        }
+        if completed && self.reply.error.is_none() {
+            self.reply.top_p =
+                context.and_then(|ctx| self.top_p.finish(ctx, self.reply.model.as_deref()));
         }
         self.reply
     }
@@ -562,6 +584,7 @@ pub(super) async fn consume(
     expected: Option<usize>,
     start: Instant,
     key: &str,
+    context: Option<&TopPContext>,
     progress: impl FnMut(usize),
 ) -> Reply {
     let mut decoder = Decoder::new(api, expected);
@@ -571,13 +594,75 @@ pub(super) async fn consume(
     )
     .await
     .unwrap_or_else(|_| Err("Stream timed out".into()));
-    decoder.finish(result, key)
+    decoder.finish(result, key, context)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::codex_top_p::{TopPSource, TopPStatus};
     use serde_json::json;
+
+    #[test]
+    fn top_p_only_reads_native_responses_and_skips_tokenizer_probes() {
+        let mut response = json!({
+            "model":"gpt-6.2-sol", "status":"completed", "top_p":0,
+            "output":[{"type":"message","content":[{"type":"output_text","text":"1 ".repeat(80)}]}],
+            "response":{"top_p":0.8}, "top_probability":0.9
+        });
+        let context = TopPContext::direct(&json!({"model":"gpt-6.2-sol"}), true);
+        let decode = |api, expected, body: &Value| {
+            let mut d = Decoder::new(api, expected);
+            let result = d.event(body, 1., true);
+            d.finish(result, "", Some(&context))
+        };
+        let sample = decode(Api::Responses, Some(80), &response);
+        let value = sample.top_p.unwrap();
+        assert_eq!(value.source, TopPSource::Json);
+        assert_eq!(value.status, TopPStatus::Drift);
+        assert_eq!(value.observed, 0.);
+        assert!(decode(Api::Responses, None, &response).top_p.is_none());
+        response.as_object_mut().unwrap().remove("top_p");
+        assert!(decode(Api::Responses, Some(80), &response).top_p.is_none());
+        let chat = json!({"top_p":0.98,"choices":[{"finish_reason":"stop","message":{"content":"1 ".repeat(80)}}]});
+        let sample = decode(Api::Chat, Some(80), &chat);
+        assert!(sample.error.is_none() && sample.top_p.is_none());
+    }
+
+    #[test]
+    fn top_p_sealed_numbers_survive_early_eof_without_an_observation() {
+        let context = TopPContext::direct(&json!({"model":"gpt-6.3-astra"}), true);
+        for end in [
+            "",
+            "response.failed",
+            "response.incomplete",
+            "response.completed",
+        ] {
+            let mut d = Decoder::new(Api::Responses, Some(80));
+            d.event(
+                &json!({"type":"response.created","response":{"id":"r","top_p":0.98}}),
+                1.,
+                false,
+            )
+            .unwrap();
+            d.event(
+                &json!({"type":"response.output_text.delta","delta":"1 ".repeat(90)}),
+                2.,
+                false,
+            )
+            .unwrap();
+            let result = if end.is_empty() {
+                d.frame(b"data: [DONE]", 3.)
+            } else {
+                d.event(&json!({"type":end,"response":{"id":"r"}}), 3., false)
+            };
+            let out = d.finish(result, "", Some(&context));
+            assert!(out.error.is_none() && out.truncated);
+            assert_eq!(out.count, 80);
+            assert_eq!(out.top_p.is_some(), end == "response.completed");
+        }
+    }
+
     #[test]
     fn split_digits_and_late_error() {
         let mut d = Decoder::new(Api::Responses, Some(80));
@@ -585,7 +670,7 @@ mod tests {
         assert_eq!(d.reply.count, 79);
         d.append("55 ", 300.);
         d.append(" 10 ", 400.);
-        let out = d.finish(Err("broken".into()), "");
+        let out = d.finish(Err("broken".into()), "", None);
         assert!(out.error.is_none());
         assert_eq!(out.count, 80);
         assert!(out.accepted_text.ends_with("355"));
@@ -606,7 +691,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let out = d.finish(Ok(()), "");
+        let out = d.finish(Ok(()), "", None);
         assert_eq!(out.speed, Some(400.));
         assert!(!out.estimated);
         assert_eq!(out.model.as_deref(), Some("actual"));
@@ -649,6 +734,7 @@ mod tests {
                 Some(80),
                 Instant::now(),
                 "",
+                None,
                 |_| {},
             )
             .await;
@@ -703,6 +789,7 @@ mod tests {
                 Some(case["expected_count"].as_u64().unwrap() as usize),
                 start,
                 "test-key",
+                None,
                 |_| {},
             )
             .await;

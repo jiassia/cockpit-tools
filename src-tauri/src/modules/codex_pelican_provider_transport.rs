@@ -68,12 +68,8 @@ pub async fn run_pelican_provider_chat(
         .map_err(|_| "pelican.error.workerFailed".to_string())??;
         let (collection, client_model, dir, mut handle) = prepared;
         let result = pelican_with_cancel(cancel, PELICAN_TOTAL_TIMEOUT, async {
-            let (body, headers) = build_pelican_request(
-                &client_model,
-                &effort,
-                &request.prompt,
-                &format!("{}:{}", request.run_id, request.provider_id),
-            )?;
+            let (body, headers, context) =
+                build_pelican_request(&client_model, &effort, &request.prompt, false)?;
             let client =
                 build_localhost_http_client(PELICAN_TOTAL_TIMEOUT, "Pelican provider test")?;
             let mut builder = client
@@ -98,7 +94,9 @@ pub async fn run_pelican_provider_chat(
                     extract_provider_gateway_test_error_message(&safe)
                 ));
             }
-            pelican_consume_response(response, PELICAN_IDLE_TIMEOUT, &on_delta).await
+            // Other wire protocols produce synthetic Responses events.
+            let context = (request.wire_api == "responses").then_some(&context);
+            pelican_consume_response(response, PELICAN_IDLE_TIMEOUT, &on_delta, context).await
         })
         .await;
         let stopped = handle.shutdown(GATEWAY_SHUTDOWN_TIMEOUT).await;

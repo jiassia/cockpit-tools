@@ -231,11 +231,27 @@ impl Route {
         self.chatgpt && !self.chatgpt_plan
     }
 
+    pub(crate) fn official_top_p_source(&self) -> bool {
+        self.wire_api == WireApi::Responses
+            && !self.headers.contains_key("x-xai-token-auth")
+            && official_top_p_endpoint(self.chatgpt, self.chatgpt_plan, &self.base_url)
+    }
+
     pub fn continuity_id(&self) -> &str {
         self.continuity_account_id
             .as_deref()
             .unwrap_or(&self.account_id)
     }
+}
+
+// Each grant has a fixed upstream. A user-configured API key cannot opt in
+// by choosing the same base or model name.
+fn official_top_p_endpoint(chatgpt: bool, plan: bool, base_url: &str) -> bool {
+    matches!(
+        (chatgpt, plan, base_url.trim_end_matches('/')),
+        (true, false, "https://chatgpt.com/backend-api/codex")
+            | (false, true, "https://api.openai.com/v1")
+    )
 }
 
 #[derive(Clone)]
@@ -490,6 +506,11 @@ pub trait Host: Send + Sync + 'static {
 
     #[cfg(test)]
     fn antigravity_fixture(&self) -> bool { false }
+
+    #[cfg(test)]
+    fn top_p_official_fixture(&self) -> bool {
+        false
+    }
 
     /// Resolve an explicit native-delegate grant before generic routing, history
     /// rebuilding, account reselection or retry policy can run. None preserves
@@ -760,4 +781,26 @@ pub trait Host: Send + Sync + 'static {
         })
     }
     fn record(&self, report: RequestReport) -> BoxFuture<'_, ()>;
+}
+
+#[cfg(test)]
+#[test]
+fn top_p_requires_the_official_endpoint_for_the_selected_grant() {
+    let codex = "https://chatgpt.com/backend-api/codex";
+    let plan = "https://api.openai.com/v1";
+    assert!(official_top_p_endpoint(true, false, codex));
+    assert!(official_top_p_endpoint(false, true, plan));
+    assert!(!official_top_p_endpoint(false, false, plan));
+    assert!(!official_top_p_endpoint(true, false, plan));
+    assert!(!official_top_p_endpoint(false, true, codex));
+    for url in [
+        "http://chatgpt.com/backend-api/codex",
+        "https://chatgpt.com.example.org/backend-api/codex",
+        "https://chatgpt.com:8443/backend-api/codex",
+        "https://example.org/https://chatgpt.com/backend-api/codex",
+        "https://chatgpt.com/backend-api/codex/other",
+        "https://chatgpt.com/backend-api/codex?source=codex",
+    ] {
+        assert!(!official_top_p_endpoint(true, false, url));
+    }
 }

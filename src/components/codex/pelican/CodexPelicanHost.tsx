@@ -64,7 +64,7 @@ export function CodexPelicanHost() {
       if (!disposed && batch) {
         const store = useCodexPelicanStore.getState();
         store.receive(batch);
-        if (store.view === 'setup') store.show('results');
+        if (store.view === 'setup' && (!store.fingerprintReview || isPelicanRunning(batch))) store.show('results');
       }
     }).catch((cause) => { if (!disposed) setConnectionError(String(cause)); });
     return () => { disposed = true; };

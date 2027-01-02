@@ -6,7 +6,11 @@ import { CodexApiServiceAccountLabel } from './CodexApiServiceFields';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Activity, CheckCircle2, ChevronDown, CircleAlert, Clock3, Copy, FileJson, Gauge, Info, Link2Off, RefreshCw, Route, X, XCircle } from 'lucide-react';
-import type { CodexLocalAccessRequestDetail, CodexLocalAccessUsageEvent, CodexRequestReasoning, CodexResponsesHistoryRejection } from '../../types/codexLocalAccess';
+import type { CodexLocalAccessRequestAttempt, CodexLocalAccessRequestDetail, CodexLocalAccessUsageEvent, CodexRequestReasoning, CodexResponsesHistoryRejection } from '../../types/codexLocalAccess';
+import { useCodexAccountStore } from '../../stores/useCodexAccountStore';
+import { fingerprintReviewBlock, useCodexPelicanStore } from '../../stores/useCodexPelicanStore';
+import { pelicanReviewIdentity } from './pelican/pelicanSetupModel';
+import { CodexTopPObservation } from './CodexTopPObservation';
 import { clearCodexLocalAccessRequestAffinity, getCodexLocalAccessRequestDetail } from '../../services/codexLocalAccessService';
 import { accountQueueTimeout, formatRequestDiagnosticError, formatRequestPayloadBody, hasRequestFirstResponse, recordedReasoningLabel, recordedServiceTierAdaptation, requestAuthorizationRouteKey, requestDiagnosticErrorSource, requestDiagnosticPhaseKey, requestedServiceTierLabelKey } from '../../utils/codexRequestDiagnostics';
 import { useEscCloseTopmost } from '../../hooks/useEscClose';
@@ -57,6 +61,18 @@ function includesDisabled(snapshot?: CodexRequestReasoning | null) {
     || snapshot?.configurationEffort === 'disabled';
 }
 
+function reviewIdentity(attempt: CodexLocalAccessRequestAttempt, accounts: CodexAccount[]) {
+  const account = accounts.find(item => item.id === attempt.accountId);
+  // Local OAuth forwards its workspace. Independent authorization strips this header.
+  const compareWorkspace = attempt.upstreamChatgptAccountId
+    || (attempt.upstreamIdentityMetadataCaptured && attempt.authorizationRoute !== 'official');
+  if (!account || !attempt.modelId.trim()
+    || (attempt.startedAtMs > 0 && account.created_at * 1000 > attempt.startedAtMs)
+    || (attempt.accountEmail && attempt.accountEmail.trim().toLowerCase() !== account.email.trim().toLowerCase())
+    || (compareWorkspace && (attempt.upstreamChatgptAccountId ?? '') !== (account.account_id ?? ''))) return null;
+  return pelicanReviewIdentity(account);
+}
+
 const historyShapeFields = ['inputItems', 'messages', 'toolCalls', 'toolOutputs', 'compactionItems', 'hasPreviousResponse', 'hasCompactionControl'] as const;
 const historyRejectionFlags = ['compactionRequest', 'rebuiltHistory', 'recoveredContinuation'] as const;
 
@@ -92,6 +108,8 @@ export function CodexRequestDetailModal({ event, accounts, accountDisplayNames =
 }) {
   const { t } = useTranslation();
   const byId = useMemo(() => new Map(accounts?.map(a => [a.id, a])), [accounts]);
+  const liveAccounts = useCodexAccountStore(state => state.accounts);
+  const reviewBlock = useCodexPelicanStore(fingerprintReviewBlock);
   const dialog = useRef<HTMLDivElement>(null);
   const active = useRef(true);
   const version = useRef(0);
@@ -185,6 +203,23 @@ export function CodexRequestDetailModal({ event, accounts, accountDisplayNames =
   const pricingTier = hasRecordedRates
     ? tierLabel(event.serviceTier && event.serviceTier !== 'auto' ? event.serviceTier : 'standard') : '—';
   const priceFormat = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD', maximumFractionDigits: 10 });
+  const reviewButton = (attempt: CodexLocalAccessRequestAttempt) => {
+    const identity = reviewIdentity(attempt, liveAccounts);
+    const reason = identity ? reviewBlock : 'codex.topP.reviewUnavailable';
+    const hint = `codex-top-p-review-${attempt.sequence}`;
+    const open = () => {
+      if (!identity || reason || !active.current || detail?.requestId !== event.requestId
+        || reviewIdentity(attempt, useCodexAccountStore.getState().accounts) !== identity) return;
+      if (useCodexPelicanStore.getState().openFingerprintReview(attempt.accountId, attempt.modelId, identity)) onClose();
+    };
+    return <div className="codex-request-attempt-meta">
+      <button type="button" className="btn btn-secondary btn-sm codex-top-p-review"
+        disabled={loading || !!reason} aria-describedby={reason ? hint : undefined} onClick={open}>
+        {t('codex.topP.review')}
+      </button>
+      {reason && <span id={hint}>{t(reason)}</span>}
+    </div>;
+  };
   return createPortal(<div className="modal-overlay codex-request-detail-overlay">
     <div className="modal codex-request-detail-modal" ref={dialog} role="dialog" aria-modal="true" aria-labelledby="codex-request-detail-title" tabIndex={-1}>
       <div className="modal-header">
@@ -361,6 +396,9 @@ export function CodexRequestDetailModal({ event, accounts, accountDisplayNames =
                       <CircleAlert size={13} aria-hidden="true" /> {t('codex.requestDiagnostics.responseModelDiffers')}
                     </p>}
                   </>}
+                  <CodexTopPObservation t={t} observation={attempt.topP}>
+                    {attempt.topP?.status === 'drift' && reviewButton(attempt)}
+                  </CodexTopPObservation>
                   <CodexAuthorizationFallbackTrace trace={attempt.authorizationFallback} />
                   {recordedServiceTierAdaptation(attempt.serviceTierAdaptation)?.reason === 'official_default_only' && <div className="codex-request-diagnostics-hint">
                     <p>{t('codex.apiService.logs.speedAdjusted', { tier: tierLabel(attempt.serviceTierAdaptation!.requestedTier) })}</p>

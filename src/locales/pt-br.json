@@ -3642,6 +3642,25 @@
     "other_group": "Outros modelos"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P do servidor de origem {{value}}",
+      "reference": "Referência empírica {{value}}",
+      "drift": "Possível queda de raciocínio",
+      "conflict": "Dados de resposta inconsistentes",
+      "sample": "Amostra {{index}}",
+      "reasoning": "Raciocínio",
+      "fingerprint": "Impressão do modelo",
+      "clientSet": "Definido pelo cliente",
+      "inherited": "Herdado do turno anterior",
+      "upstreamSet": "Enviado ao servidor de origem",
+      "omitted": "Não enviado ao servidor de origem",
+      "review": "Abrir a revisão da impressão do modelo",
+      "reviewUnavailable": "A conta está indisponível ou a identidade de login mudou.",
+      "reviewBusy": "Um teste está sendo iniciado ou já está em andamento.",
+      "reviewEditing": "Primeiro, conclua a configuração do teste atual.",
+      "reviewCost": "Iniciar um teste de impressão do modelo consome parte da cota da conta.",
+      "reviewModel": "Não foi possível confirmar o suporte ao modelo selecionado. Escolha um modelo disponível."
+    },
     "card": {
       "accountId": "ID da conta",
       "profile": "Detalhes da conta",

@@ -3896,6 +3896,25 @@
     "other_group": "其他模型"
   },
   "codex": {
+    "topP": {
+      "observed": "上游 Top P {{value}}",
+      "reference": "经验参考 {{value}}",
+      "drift": "疑似降智",
+      "conflict": "响应数据不一致",
+      "sample": "样本 {{index}}",
+      "reasoning": "推理题",
+      "fingerprint": "模型指纹",
+      "clientSet": "客户端已设置",
+      "inherited": "继承自上一轮",
+      "upstreamSet": "已发送给上游",
+      "omitted": "未发送给上游",
+      "review": "打开指纹复检",
+      "reviewUnavailable": "账号不可用或登录身份已变化。",
+      "reviewBusy": "测试正在启动或运行。",
+      "reviewEditing": "请先完成当前测试设置。",
+      "reviewCost": "开始指纹检测会消耗账号额度。",
+      "reviewModel": "无法确认所选模型受支持，请选择可用的模型。"
+    },
     "card": {
       "accountId": "账号 ID",
       "profile": "账号资料",

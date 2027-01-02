@@ -3642,6 +3642,25 @@
     "other_group": "Inne modele"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P serwera nadrzędnego {{value}}",
+      "reference": "Empiryczna wartość odniesienia {{value}}",
+      "drift": "Możliwy spadek zdolności rozumowania",
+      "conflict": "Niespójne dane odpowiedzi",
+      "sample": "Próbka {{index}}",
+      "reasoning": "Zadanie logiczne",
+      "fingerprint": "Odcisk modelu",
+      "clientSet": "Ustawiono po stronie klienta",
+      "inherited": "Odziedziczono z poprzedniej tury",
+      "upstreamSet": "Wysłano do serwera nadrzędnego",
+      "omitted": "Nie wysłano do serwera nadrzędnego",
+      "review": "Otwórz ponowną weryfikację odcisku",
+      "reviewUnavailable": "Konto jest niedostępne lub zmieniła się tożsamość używana do logowania.",
+      "reviewBusy": "Test jest właśnie uruchamiany lub już trwa.",
+      "reviewEditing": "Najpierw dokończ konfigurację bieżącego testu.",
+      "reviewCost": "Uruchomienie testu odcisku zużywa część limitu konta.",
+      "reviewModel": "Nie udało się potwierdzić obsługi wybranego modelu. Wybierz dostępny model."
+    },
     "card": {
       "accountId": "ID konta",
       "profile": "Informacje o koncie",

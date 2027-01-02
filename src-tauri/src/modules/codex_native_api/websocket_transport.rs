@@ -237,6 +237,8 @@ pub(super) async fn open_http(
         sse_messages(bytes, state.options.max_event_bytes)
     } else {
         let response = collect_json(state, bytes, policy, deadline).await?;
+        // Finish from the original root before synthesizing the WebSocket frames.
+        tracker.observe_top_p_json(&response);
         json_messages(response)?
     };
     Ok(Transport {

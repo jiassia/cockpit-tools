@@ -3642,6 +3642,25 @@
     "other_group": "其他模型"
   },
   "codex": {
+    "topP": {
+      "observed": "上游 Top P {{value}}",
+      "reference": "經驗參考 {{value}}",
+      "drift": "疑似降智",
+      "conflict": "回應資料不一致",
+      "sample": "樣本 {{index}}",
+      "reasoning": "推理題",
+      "fingerprint": "模型指紋",
+      "clientSet": "用戶端已設定",
+      "inherited": "沿用上一輪的設定",
+      "upstreamSet": "已傳送至上游",
+      "omitted": "未傳送至上游",
+      "review": "開啟指紋複檢",
+      "reviewUnavailable": "帳號無法使用或登入身分已變更。",
+      "reviewBusy": "測試正在啟動或執行中。",
+      "reviewEditing": "請先完成目前的測試設定。",
+      "reviewCost": "開始指紋檢測會消耗帳號額度。",
+      "reviewModel": "無法確認是否支援所選模型，請選擇可用的模型。"
+    },
     "card": {
       "accountId": "帳號 ID",
       "profile": "帳號資料",

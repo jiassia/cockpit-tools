@@ -18,6 +18,7 @@ import { PelicanAccountPicker } from './PelicanAccountPicker';
 import { PelicanFingerprintBank, usePelicanFingerprintBank } from './PelicanFingerprintBank';
 import { eligiblePelicanAccounts, pelicanAccountContext } from './pelicanSetupModel';
 import { pelicanError } from './pelicanUtils';
+import { CodexTopPObservation } from '../CodexTopPObservation';
 import './PelicanMonitor.css';
 
 const when = (at: number) => new Date(at).toLocaleString();
@@ -397,6 +398,7 @@ function CheckHistory({ accountId, refresh }: { accountId: string; refresh: numb
           {fp.autoExcluded && <span>{t('pelicanMonitor.excluded')}</span>}
           {fp.apiAction && <span>{t('pelicanMonitor.api.' + fp.apiAction)}</span>}
         </div>}
+        <CodexTopPObservation t={t} round={row.topP} className="pelican-monitor-window" />
         {range && <span className="pelican-monitor-window">{t(row.windowFrom == null ? 'pelicanMonitor.first' : 'pelicanMonitor.window')} · {range}</span>}
       </div>;
     })}

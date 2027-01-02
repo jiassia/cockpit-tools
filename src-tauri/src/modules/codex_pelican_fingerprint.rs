@@ -3,6 +3,7 @@ use super::stream::{Api, Reply};
 use super::*;
 use crate::modules::{
     codex_local_access::{self as access, PelicanQuotaSnapshot},
+    codex_top_p::{TopPContext, TopPObservation},
     dubias_core::{self as core, Analysis, Decision},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -404,9 +405,10 @@ impl Target {
         progress: impl Fn(usize),
     ) -> Result<Reply, String> {
         let _permit = HTTP.acquire().await.map_err(|_| lock_error())?;
+        let official = matches!(self.route, Route::Account(_));
         let body = body(
             self.api,
-            matches!(self.route, Route::Account(_)),
+            official,
             &self.model,
             text,
             image,
@@ -441,7 +443,18 @@ impl Target {
         let (response, start, key) = tokio::time::timeout(Duration::from_secs(120), call)
             .await
             .map_err(|_| "PELICAN_TIMEOUT")??;
-        Ok(stream::consume(response, self.api, expected, start, key, progress).await)
+        let context = (self.api == Api::Responses && expected.is_some())
+            .then(|| TopPContext::direct(&body, official));
+        Ok(stream::consume(
+            response,
+            self.api,
+            expected,
+            start,
+            key,
+            context.as_ref(),
+            progress,
+        )
+        .await)
     }
 }
 
@@ -480,6 +493,7 @@ pub(super) struct Reading {
     pub verdict: String,
     pub prediction: Option<String>,
     pub probability: Option<f64>,
+    pub top_p_samples: Vec<Option<TopPObservation>>,
 }
 
 impl Reading {
@@ -488,6 +502,7 @@ impl Reading {
             verdict: reason.into(),
             prediction: None,
             probability: None,
+            top_p_samples: Vec::new(),
         }
     }
 
@@ -518,6 +533,7 @@ impl Reading {
             .into(),
             prediction: Some(analysis.prediction.clone()),
             probability: Some(probability),
+            top_p_samples: Vec::new(),
         }
     }
 }
@@ -543,28 +559,56 @@ pub(super) async fn scheduled(
     }
     let challenges = prepare_challenges(1)?.pop().ok_or(INVALID)?;
     let target = Box::pin(Target::account(id, model.into(), Some(effort.into()))).await?;
+    let detector = data.detector.clone();
+    scheduled_samples(&target, &challenges, claimed, minimum, move |outputs| {
+        detector.analyze(outputs, true)
+    })
+    .await
+}
+
+async fn scheduled_samples(
+    target: &Target,
+    challenges: &[PreparedChallenge],
+    claimed: (&str, &str),
+    minimum: u8,
+    analyze: impl FnOnce(&[core::Output]) -> Analysis + Send + 'static,
+) -> Result<Reading, String> {
     let replies = futures::future::join_all(
         challenges
             .iter()
             .map(|c| target.request(&c.prompt, None, Some(c.expected_count), |_| {})),
     )
     .await;
+    // join_all preserves challenge order, including gaps from failed samples.
+    let top_p_samples: Vec<_> = replies
+        .iter()
+        .map(|result| result.as_ref().ok().and_then(|r| r.top_p))
+        .collect();
     let mut outputs = Vec::with_capacity(3);
     for (challenge, reply) in challenges.iter().zip(replies) {
-        let reply = reply?;
-        if reply.error.is_some() {
-            return Ok(Reading::skipped("failed"));
-        }
+        let reply = match reply {
+            Ok(reply) if reply.error.is_none() => reply,
+            // The monitor treats both transport and decoding errors as a failed reading.
+            // Keep the other challenges' observations without scoring an incomplete set.
+            _ => {
+                return Ok(Reading {
+                    top_p_samples,
+                    ..Reading::skipped("failed")
+                })
+            }
+        };
         outputs.push(core::Output {
             text: reply.accepted_text,
             expected_count: challenge.expected_count as u64,
         });
     }
-    let detector = data.detector.clone();
-    let analysis = tokio::task::spawn_blocking(move || detector.analyze(&outputs, true))
+    let analysis = tokio::task::spawn_blocking(move || analyze(&outputs))
         .await
         .map_err(|_| "pelican.error.workerFailed")?;
-    Ok(Reading::scored(claimed, &analysis, minimum))
+    Ok(Reading {
+        top_p_samples,
+        ..Reading::scored(claimed, &analysis, minimum)
+    })
 }
 
 fn summarize(
@@ -723,6 +767,7 @@ fn sample_artifact(c: &PreparedChallenge, r: Reply) -> FingerprintSampleArtifact
             .collect(),
         raw_reply: r.raw,
         response_model: r.model,
+        top_p: r.top_p,
         response_id: r.id,
         ttft_ms: r.ttft,
         tokens_per_second: r.speed,
@@ -799,6 +844,7 @@ pub(super) async fn run(job: &ActiveBatch, index: usize, batch: &Batch) -> Resul
                 }
                 .into();
                 s.response_model = r.model.clone();
+                s.top_p = r.top_p;
                 s.ttft_ms = r.ttft;
                 s.tokens_per_second = r.speed;
                 s.speed_estimated = r.estimated;
@@ -962,8 +1008,136 @@ pub(super) fn interrupt(item: &mut Item, status: &str) {
 }
 
 #[cfg(test)]
+fn calibrated_fixture() -> Analysis {
+    serde_json::from_value(json!({
+        "decision":"scored", "prediction":"model", "prediction_name":"Model",
+        "family_prediction":"family", "family_prediction_name":"Family",
+        "results":[], "probability":0.75, "probability_status":"reference_calibrated",
+        "used_outputs":3, "diagnostics":[], "method":"test",
+        "model_version":{"base_sha256":"fixture"},
+        "evidence":{"insufficient":false,"label":"","reason":"","method":"test"}
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(super) async fn scheduled_fixture(url: &str) -> Reading {
+    let target = Target {
+        route: Route::Provider(Provider {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            url: url.into(),
+            api_key: "fixture".into(),
+            wire: "responses".into(),
+            scheme: None,
+        }),
+        api: Api::Responses,
+        model: "gpt-6.3-astra".into(),
+        effort: Some("high".into()),
+        profile: "provider-responses".into(),
+        quota: Mutex::new(None),
+    };
+    let challenges = (0..3)
+        .map(|index| PreparedChallenge {
+            index,
+            prompt: format!("sample-{index}"),
+            expected_count: 300 + index,
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    scheduled_samples(&target, &challenges, ("model", "family"), 75, |outputs| {
+        // Exercise the actual decoder and strict scoring inputs without a remote reference bank.
+        assert_eq!(outputs.len(), 3);
+        for (index, output) in outputs.iter().enumerate() {
+            let n = 300 + index as u32;
+            assert_eq!(output.expected_count, u64::from(n));
+            assert_eq!(
+                core::parse_numbers(&output.text),
+                (1..=n).collect::<Vec<_>>()
+            );
+        }
+        calibrated_fixture()
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn top_p_scheduled_requests_keep_challenge_order_count_and_score() {
+        use crate::modules::codex_top_p::TopPStatus;
+        use axum::{routing::post, Json, Router};
+        let mut baseline = None;
+        for (with_top_p, failed) in [(false, false), (true, false), (true, true)] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            let gates = Arc::new([Notify::new(), Notify::new()]);
+            let app = Router::new().route("/responses", post(move |Json(body): Json<Value>| {
+                let requests = recorded.clone();
+                let gates = gates.clone();
+                async move {
+                    let index: usize = body["input"][0]["content"][0]["text"]
+                        .as_str().unwrap().strip_prefix("sample-").unwrap().parse().unwrap();
+                    // Force reverse completion independently of request arrival order.
+                    if index < 2 {
+                        gates[index].notified().await;
+                    }
+                    requests.lock().unwrap().push(body);
+                    if index > 0 {
+                        gates[index - 1].notify_one();
+                    }
+                    if failed && index == 0 {
+                        return Json(json!({"status":"failed", "top_p":1.0}));
+                    }
+                    let text = (1..=310).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+                    let mut response = json!({
+                        "model":"gpt-6.3-astra", "status":"completed",
+                        "output":[{"type":"message","content":[{"type":"output_text","text":text}]}]
+                    });
+                    if with_top_p && index < 2 {
+                        response["top_p"] = json!([1., 0.98][index]);
+                    }
+                    Json(response)
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/responses", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let reading = tokio::time::timeout(Duration::from_secs(5), scheduled_fixture(&url))
+                .await
+                .unwrap();
+            server.abort();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests.iter().all(|r| r.get("top_p").is_none()));
+            if failed {
+                assert_eq!(reading.verdict, "failed");
+                assert!(reading.probability.is_none());
+                assert!(matches!(
+                    reading.top_p_samples.as_slice(),
+                    [None, Some(_), None]
+                ));
+                continue;
+            }
+            assert_eq!(reading.verdict, "match");
+            assert_eq!(reading.prediction.as_deref(), Some("model"));
+            assert_eq!(reading.probability, Some(0.75));
+            if with_top_p {
+                assert_eq!(Some(&*requests), baseline.as_ref());
+                let [Some(first), Some(second), None] = reading.top_p_samples.as_slice() else {
+                    panic!("unexpected samples: {:?}", reading.top_p_samples);
+                };
+                assert_eq!([first.observed, second.observed], [1., 0.98]);
+                assert_eq!(second.status, TopPStatus::Observed);
+                assert!(second.reference.is_none());
+            } else {
+                baseline = Some(requests.clone());
+                assert_eq!(reading.top_p_samples, vec![None; 3]);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires DUBIAS_REF and DUBIAS_DATA"]
@@ -1010,15 +1184,7 @@ mod tests {
 
     #[test]
     fn scheduled_fingerprint_requires_complete_calibrated_evidence() {
-        let mut analysis: Analysis = serde_json::from_value(json!({
-            "decision":"scored", "prediction":"model", "prediction_name":"Model",
-            "family_prediction":"family", "family_prediction_name":"Family",
-            "results":[], "probability":0.75, "probability_status":"reference_calibrated",
-            "used_outputs":3, "diagnostics":[], "method":"test",
-            "model_version":{"base_sha256":"fixture"},
-            "evidence":{"insufficient":false,"label":"","reason":"","method":"test"}
-        }))
-        .unwrap();
+        let mut analysis = calibrated_fixture();
         let classify = |a: &Analysis, limit| Reading::scored(("model", "family"), a, limit).verdict;
         assert_eq!(classify(&analysis, 75), "match");
         assert_eq!(classify(&analysis, 76), "low_confidence");
@@ -1101,12 +1267,23 @@ mod tests {
     }
 
     #[test]
-    fn clean_wire_contract() {
+    fn top_p_clean_wire_contract() {
         let image = PreparedImagePrompt {
             caption: "read".into(),
             png_base64: "abc".into(),
         };
         let official = body(Api::Responses, true, "x", "probe", None, true, Some("high"));
+        assert!(body(
+            Api::Responses,
+            true,
+            "gpt-6.3-astra",
+            "sample",
+            None,
+            false,
+            Some("high")
+        )
+        .get("top_p")
+        .is_none());
         assert_eq!(
             official,
             json!({"model":"x","stream":true,"store":false,"instructions":"",

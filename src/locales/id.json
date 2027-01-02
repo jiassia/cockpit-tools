@@ -3690,6 +3690,25 @@
     "other_group": "Model Lainnya"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P dari server hulu {{value}}",
+      "reference": "Acuan empiris {{value}}",
+      "drift": "Penalaran mungkin menurun",
+      "conflict": "Data respons tidak konsisten",
+      "sample": "Sampel {{index}}",
+      "reasoning": "Soal penalaran",
+      "fingerprint": "Sidik jari model",
+      "clientSet": "Ditetapkan oleh klien",
+      "inherited": "Diwarisi dari giliran sebelumnya",
+      "upstreamSet": "Dikirim ke server hulu",
+      "omitted": "Tidak dikirim ke server hulu",
+      "review": "Buka pemeriksaan ulang sidik jari",
+      "reviewUnavailable": "Akun tidak tersedia atau identitas masuk telah berubah.",
+      "reviewBusy": "Pengujian sedang dimulai atau sudah berjalan.",
+      "reviewEditing": "Selesaikan pengaturan pengujian saat ini terlebih dahulu.",
+      "reviewCost": "Memulai pengujian sidik jari akan menggunakan kuota akun.",
+      "reviewModel": "Dukungan untuk model yang dipilih tidak dapat dipastikan. Pilih model yang tersedia."
+    },
     "card": {
       "accountId": "ID akun",
       "profile": "Detail akun",

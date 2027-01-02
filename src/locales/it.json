@@ -3642,6 +3642,25 @@
     "other_group": "Altri modelli"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P del server a monte {{value}}",
+      "reference": "Riferimento empirico {{value}}",
+      "drift": "Possibile calo di ragionamento",
+      "conflict": "Dati della risposta incoerenti",
+      "sample": "Campione {{index}}",
+      "reasoning": "Ragionamento",
+      "fingerprint": "Impronta modello",
+      "clientSet": "Impostato dal client",
+      "inherited": "Ereditato dal turno precedente",
+      "upstreamSet": "Inviato al server a monte",
+      "omitted": "Non inviato al server a monte",
+      "review": "Apri la verifica dell’impronta",
+      "reviewUnavailable": "L’account non è disponibile o l’identità di accesso è cambiata.",
+      "reviewBusy": "Un test è in fase di avvio o già in corso.",
+      "reviewEditing": "Completa prima la configurazione del test corrente.",
+      "reviewCost": "L’avvio di un test dell’impronta consuma parte della quota dell’account.",
+      "reviewModel": "Impossibile confermare il supporto per il modello selezionato. Scegli un modello disponibile."
+    },
     "card": {
       "accountId": "ID dell’account",
       "profile": "Dettagli account",

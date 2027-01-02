@@ -1,9 +1,112 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { deferred, loadHookModule, settlePromises } from '../../../../tests/helpers/reactHookHarness';
 import { useCodexPelicanStore } from '../../../stores/useCodexPelicanStore';
 import { isFingerprintBatch, type CodexPelicanBatch } from '../../../types/codexPelican';
 import { encodeGrayscalePng, wrapPromptLines } from './pelicanFingerprintImage';
 import { extractFullCandidates } from './PelicanFingerprintCard';
+
+test('fingerprint review opens one fresh account draft without overriding work in progress', t => {
+  const store = useCodexPelicanStore;
+  const reset = () => store.setState(store.getInitialState(), true);
+  reset();
+  t.after(reset);
+  const model = 'gpt-6.2-sol';
+  const batch = { id: 'earlier', status: 'running' } as CodexPelicanBatch;
+  for (const blocked of [{ starting: true }, { active: batch }, { visible: true }]) {
+    store.setState(blocked);
+    const before = store.getState();
+    assert.equal(before.openFingerprintReview('target', model), false);
+    assert.equal(store.getState(), before);
+    reset();
+  }
+  const draft = { model: 'previous', effort: 'high', prompt: 'saved prompt', concurrency: 4 };
+  const completed = { ...batch, status: 'completed' as const };
+  store.setState({
+    draft, active: completed, batch: completed, selectedAccountIds: ['old'], sourceMode: 'providers',
+    providerTargets: [{ providerId: 'example', apiKeyId: 'key', model: 'other' }],
+  });
+  assert.equal(store.getState().openFingerprintReview('target', model), true);
+  const opened = store.getState();
+  assert.equal(opened.visible, true);
+  assert.equal(opened.view, 'setup');
+  assert.equal(opened.testMode, 'fingerprint');
+  assert.equal(opened.sourceMode, 'accounts');
+  assert.equal(opened.batch, null);
+  assert.equal(opened.active, completed);
+  assert.deepEqual(opened.selectedAccountIds, ['target']);
+  assert.deepEqual(opened.providerTargets, []);
+  assert.deepEqual(opened.draft, { ...draft, model });
+  opened.updateFingerprintOptions({ image: true, tokenizer: true });
+  opened.setFingerprintEffort('high');
+  opened.minimize();
+  assert.equal(store.getState().visible, false);
+  assert.equal(store.getState().fingerprintReview, null);
+  assert.equal(store.getState().draft, draft);
+  assert.deepEqual(store.getState().fingerprintOptions, { image: false, tokenizer: false });
+  assert.equal(store.getState().fingerprintEffort, '');
+  for (const view of ['history', 'monitor', 'results'] as const) {
+    assert.equal(store.getState().openFingerprintReview('target', model), true);
+    store.getState().show(view);
+    const restored = store.getState();
+    assert.equal(restored.fingerprintReview, null);
+    assert.equal(restored.draft, draft);
+    assert.equal(restored.sourceMode, 'providers');
+    assert.deepEqual(restored.selectedAccountIds, ['old']);
+    assert.deepEqual(restored.providerTargets, [{ providerId: 'example', apiKeyId: 'key', model: 'other' }]);
+    restored.minimize();
+  }
+});
+
+test('fingerprint cards preserve Top P sample indices and prefer same-index artifacts in details', async t => {
+  const value = (observed: number) => ({ observed, source: 'json', status: 'observed' });
+  const samples = [
+    { index: 2, topP: null }, { index: 1, topP: { ...value(0.98), status: 'drift', reference: 1 } },
+    { index: 0, topP: value(1) },
+  ].map(sample => ({ ...sample, status: 'completed', expectedCount: 2, acceptedCount: 2 }));
+  const details = [{ index: 1 }, { index: 0, topP: value(0.996) }, { index: 2 }];
+  const pending = deferred<unknown>();
+  let startedAt = 1;
+  const h = loadHookModule(new URL('./PelicanFingerprintCard.tsx', import.meta.url), {
+    'react-dom': { createPortal: (view: unknown) => view },
+    'react-i18next': { useTranslation: () => ({
+      t: (key: string, args?: { value?: string }) => args?.value ? `${key} ${args.value}` : key,
+    }) },
+    '../../../services/codexPelicanService': { artifactPelican: async () => pending.promise },
+    '../../ModalErrorMessage': { useModalErrorState: () => ({ clear() {} }), ModalErrorMessage: () => null },
+  }, { window: { document: { body: {} } } });
+  t.after(h.unmount);
+  const view = h.render(() => h.exports.PelicanFingerprintCard({
+    batch: { id: 'record', model: 'model' }, item: { id: 'item', startedAt, status: 'completed', fingerprint: { samples, warnings: [] } },
+    label: '***', mask: () => '***',
+  }));
+  assert.match(renderToStaticMarkup(view), /topP\.observed 1\.00 \/ 0\.98 \/ —/);
+  const find = (node: any, key: string): any => {
+    if (Array.isArray(node)) return node.map(child => find(child, key)).find(Boolean);
+    const children = node?.props?.children;
+    if (node?.type === 'button' && [children].flat().includes(key)) return node.props;
+    return children && find(children, key);
+  };
+  find(view, 'pelican.fingerprint.inspectDetails').onClick();
+  // The same batch and item IDs survive retries. Ignore the first run's late file read.
+  startedAt++;
+  h.flush();
+  pending.resolve({ fingerprint: { samples: details, detectorSha256: '' } });
+  await settlePromises();
+  const retried = h.flush();
+  assert.doesNotMatch(renderToStaticMarkup(retried), /0\.996|pelican\.fingerprint\.detailSamples/);
+  find(retried, 'pelican.fingerprint.inspectDetails').onClick();
+  await settlePromises();
+  find(h.flush(), 'pelican.fingerprint.detailSamples').onClick();
+  const html = renderToStaticMarkup(h.flush());
+  assert.equal(html.match(/topP\.drift/g)?.length, 1);
+  const rows = [...html.matchAll(/<details\b(.*?)<\/details>/g)].map(match => match[1]);
+  assert.equal(rows.length, 3);
+  assert.match(rows[0], /topP\.observed 0\.98/);
+  assert.match(rows[1], /topP\.observed 0\.996/);
+  assert.doesNotMatch(rows[2], /topP\.observed/);
+});
 
 test('wrapPromptLines preserves closing punctuation and wraps CJK and Latin text', () => {
   const measure = (text: string) => [...text].length * 10;

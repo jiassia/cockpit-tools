@@ -687,15 +687,21 @@ async fn send_inner(
                 let mut next = request;
                 let mut fallback = plain_request;
                 let reasoning = super::diagnostics::ReasoningSnapshot::capture(&body);
+                let top_p = if !compact && protocol == WireApi::Responses {
+                    super::lifecycle::TopPWire::capture(prepared, &body)
+                } else {
+                    None
+                };
                 let mut first = true;
                 loop {
                     let response = opening.run_if(progress_opening, async {
                         tracker.begin_attempt("http");
                         tracker.upstream_reasoning(reasoning);
+                        tracker.upstream_top_p(&prepared.route, top_p);
                         // Metadata is not proof that a dispatched turn was unexecuted.
                         // Do not capture a replay body for guarded Responses calls.
                         if !tracker.delivery.as_ref().is_some_and(|d| d.protected) {
-                            tracker.stream_recovery = super::stream_recovery::Candidate::capture(prepared, &body, &next, reasoning);
+                            tracker.stream_recovery = super::stream_recovery::Candidate::capture(prepared, &body, &next, reasoning, top_p);
                         }
                         tracker.upstream_request_bytes(request_bytes);
                         if first {

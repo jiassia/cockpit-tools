@@ -3896,6 +3896,25 @@
     "other_group": "Other Models"
   },
   "codex": {
+    "topP": {
+      "observed": "Upstream Top P {{value}}",
+      "reference": "Empirical reference {{value}}",
+      "drift": "Possible reasoning decline",
+      "conflict": "Inconsistent response data",
+      "sample": "Sample {{index}}",
+      "reasoning": "Reasoning",
+      "fingerprint": "Model fingerprint",
+      "clientSet": "Set by client",
+      "inherited": "Inherited from the previous turn",
+      "upstreamSet": "Sent upstream",
+      "omitted": "Omitted upstream",
+      "review": "Open fingerprint review",
+      "reviewUnavailable": "The account is unavailable or its sign-in identity has changed.",
+      "reviewBusy": "A test is starting or running.",
+      "reviewEditing": "Finish editing the current test first.",
+      "reviewCost": "Starting a fingerprint test uses account quota.",
+      "reviewModel": "Model support could not be confirmed. Choose an available model."
+    },
     "card": {
       "accountId": "Account ID",
       "profile": "Account details",

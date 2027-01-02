@@ -3642,6 +3642,25 @@
     "other_group": "Andere Modelle"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P des Upstream-Servers {{value}}",
+      "reference": "Empirischer Referenzwert {{value}}",
+      "drift": "Möglicher Leistungsabfall",
+      "conflict": "Widersprüchliche Antwortdaten",
+      "sample": "Stichprobe {{index}}",
+      "reasoning": "Denkaufgabe",
+      "fingerprint": "Modell-Fingerabdruck",
+      "clientSet": "Vom Client festgelegt",
+      "inherited": "Aus der vorherigen Runde übernommen",
+      "upstreamSet": "An den Upstream-Server gesendet",
+      "omitted": "Nicht an den Upstream-Server gesendet",
+      "review": "Erneute Fingerabdruckprüfung öffnen",
+      "reviewUnavailable": "Das Konto ist nicht verfügbar oder die Anmeldeidentität hat sich geändert.",
+      "reviewBusy": "Ein Test startet gerade oder läuft bereits.",
+      "reviewEditing": "Bitte zuerst die Einstellungen für den aktuellen Test abschließen.",
+      "reviewCost": "Der Start einer Fingerabdruckprüfung verbraucht Kontingent des Kontos.",
+      "reviewModel": "Die Unterstützung für das ausgewählte Modell konnte nicht bestätigt werden. Bitte ein verfügbares Modell auswählen."
+    },
     "card": {
       "accountId": "Konto-ID",
       "profile": "Kontodetails",

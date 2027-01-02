@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { isValidElement, type ReactElement } from 'react';
-import { loadHookModule, settlePromises } from '../../../../tests/helpers/reactHookHarness';
+import { deferred, loadHookModule, settlePromises } from '../../../../tests/helpers/reactHookHarness';
 import { useCodexPelicanStore } from '../../../stores/useCodexPelicanStore';
 import { CODEX_PELICAN_DEFAULT_PROMPT, type CodexPelicanBatch } from '../../../types/codexPelican';
 import type { CodexAccount } from '../../../types/codex';
@@ -13,6 +13,117 @@ function elements(node: unknown): ReactElement<Record<string, any>>[] {
   if (!isValidElement<Record<string, any>>(node)) return [];
   return [node, ...elements(node.props.children)];
 }
+
+function reviewFixture(ctx: TestContext, renderImages?: () => Promise<unknown[]>) {
+  const store = useCodexPelicanStore;
+  const reset = () => store.setState(store.getInitialState(), true);
+  reset();
+  ctx.after(reset);
+  const accounts = [{ id: 'a', email: 'a@example.invalid' }];
+  const supported = 'available';
+  const calls: unknown[] = [];
+  const checked: string[] = [];
+  const t = (key: string) => key;
+  const error = { clear() {}, set(message: string) { assert.fail(message); } };
+  const useStore = Object.assign((read: (s: ReturnType<typeof store.getState>) => unknown) => read(store.getState()), {
+    getState: store.getState,
+  });
+  store.setState({ start: async request => { calls.push(request); } });
+  store.getState().openFingerprintReview('a', renderImages ? supported : 'unlisted');
+  if (renderImages) store.getState().updateFingerprintOptions({ image: true });
+  const mount = () => loadHookModule(new URL('./PelicanSetup.tsx', import.meta.url), {
+    'react-i18next': { useTranslation: () => ({ t }) },
+    '../../../stores/useCodexPelicanStore': { useCodexPelicanStore: useStore },
+    '../../../stores/useCodexAccountStore': { useCodexAccountStore: Object.assign(() => accounts, { getState: () => ({ accounts }) }) },
+    '../../../services/codexWakeupService': {
+      getCodexWakeupState: async () => ({ model_presets: [{ id: 'available-id', model: supported }] }),
+    },
+    '../../../services/codexPelicanService': {
+      fingerprintDataStatusPelican: async (models: string[]) => {
+        checked.push(...models);
+        return { ready: true, supportedModels: models.filter(model => model === supported) };
+      },
+      fingerprintDataRefreshPelican: async () => { calls.push('refresh'); },
+      fingerprintPrepareChallengesPelican: async () => [],
+    },
+    './pelicanFingerprintImage': { renderFingerprintChallengesWithImages: renderImages },
+    '../../../hooks/useDurableUiSetting': { useDurableUiSetting: () => '' },
+    '../../ModalErrorMessage': { useModalErrorState: () => error, ModalErrorMessage: () => null },
+    '../../SingleSelectDropdown': { SingleSelectDropdown: 'dropdown' },
+    './PelicanAccountPicker': { PelicanAccountPicker: 'picker' },
+    './PelicanProviderSetup': { PelicanProviderSetup: 'providers' },
+  }, { requestAnimationFrame: (cb: () => void) => cb() });
+  const h = mount();
+  ctx.after(h.unmount);
+  h.render(() => h.exports.PelicanSetup({ mask: () => '***' }));
+  const fields = () => elements(h.flush());
+  const submit = () => fields().find(node => node.type === 'form')!.props.onSubmit({ preventDefault() {} });
+  const button = () => fields().find(node => node.props.type === 'submit')!.props;
+  return { h, mount, store, fields, submit, button, checked, calls, supported, accounts };
+}
+
+test('an image review cannot start from an unmounted setup or with a replaced selection', async ctx => {
+  const images = [deferred<unknown[]>(), deferred<unknown[]>()];
+  let rendering = 0;
+  const { store, h, mount, submit, calls } = reviewFixture(ctx, () => {
+    return images[rendering++].promise;
+  });
+  await settlePromises();
+  submit();
+  await settlePromises();
+  assert.equal(rendering, 1);
+  // Reuse the same store snapshot so checking only the review object cannot pass this test.
+  h.unmount();
+  const reopened = mount();
+  ctx.after(reopened.unmount);
+  reopened.render(() => reopened.exports.PelicanSetup({ mask: () => '***' }));
+  await settlePromises();
+  images[0].resolve([]);
+  await settlePromises();
+  assert.deepEqual(calls, []);
+  elements(reopened.flush()).find(node => node.type === 'form')!.props.onSubmit({ preventDefault() {} });
+  await settlePromises();
+  assert.equal(rendering, 2);
+  store.getState().setSelectedAccountIds([]);
+  images[1].resolve([]);
+  await settlePromises();
+  assert.deepEqual(calls, []);
+});
+
+test('fingerprint review waits for a supported model and explicit submission, and cancels without refreshing the bank', async ctx => {
+  const { store, h, fields, submit, button, checked, calls, supported, accounts } = reviewFixture(ctx);
+  await settlePromises();
+  assert.equal(fields().find(node => node.props['data-field'] === 'model')!.props.value, 'unlisted');
+  assert.ok(fields().some(node => node.props.children === 'codex.topP.reviewModel'));
+  assert.ok(fields().some(node => node.props.children === 'codex.topP.reviewCost'));
+  assert.equal(button().disabled, true);
+  submit();
+  store.getState().setSourceMode('providers');
+  assert.equal(button().disabled, true);
+  store.getState().setSourceMode('accounts');
+  for (const value of ['a', 'av', 'ava']) {
+    fields().find(node => node.props['data-field'] === 'model')!.props.onChange({ target: { value } });
+  }
+  assert.deepEqual(checked, ['unlisted']);
+  fields().find(node => node.props.ariaLabel === 'pelican.model')!.props.onChange('available-id');
+  h.flush();
+  await settlePromises();
+  assert.equal(button().disabled, false);
+  assert.deepEqual(calls, []);
+  submit();
+  await settlePromises();
+  assert.equal(calls.length, 1);
+  const request = calls[0] as { mode: string; model: string; accountIds: string[]; providerTargets?: unknown };
+  assert.equal(request.mode, 'fingerprint');
+  assert.equal(request.model, supported);
+  assert.deepEqual([...request.accountIds], ['a']);
+  assert.equal(request.providerTargets, undefined);
+  calls.length = 0;
+  accounts.pop();
+  submit();
+  store.getState().minimize();
+  assert.deepEqual(calls, []);
+});
 
 test('only live account results open the exact account once, keeping the batch and privacy settings', t => {
   const store = useCodexPelicanStore;

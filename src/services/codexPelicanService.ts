@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { RoundTopP } from '../types/codexTopP';
 import type {
   CodexPelicanArtifact,
   CodexPelicanBatch,
@@ -103,6 +104,7 @@ export interface MonitorSchedule extends MonitorSettings {
 
 export interface MonitorCheck {
   id: number;
+  topP?: RoundTopP | null;
   checkedAt: number;
   status: MonitorStatus;
   windowFrom: number | null;

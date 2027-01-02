@@ -31,7 +31,14 @@ interface PelicanState {
   dismissedIds: Set<string>;
   starting: boolean;
   startSnapshots: Map<string, CodexPelicanBatch>;
+  fingerprintReview: {
+    accountId: string;
+    identity?: string;
+    previous: Pick<PelicanState, 'draft' | 'testMode' | 'sourceMode' | 'selectedAccountIds' | 'providerTargets'
+      | 'fingerprintOptions' | 'fingerprintEffort'>;
+  } | null;
   open: (accountIds?: string[]) => void;
+  openFingerprintReview: (accountId: string, model: string, identity?: string) => boolean;
   openProviders: (targets: CodexPelicanProviderTarget[]) => void;
   setTestMode: (mode: CodexPelicanTestMode) => void;
   setSourceMode: (mode: 'accounts' | 'providers') => void;
@@ -50,12 +57,22 @@ interface PelicanState {
   dismiss: (batchId: string) => Promise<void>;
 }
 
+export function fingerprintReviewBlock(state: PelicanState) {
+  if (state.starting || isPelicanRunning(state.active)) return 'codex.topP.reviewBusy';
+  if (state.visible && (state.view === 'setup' || state.view === 'monitor')) return 'codex.topP.reviewEditing';
+  return null;
+}
+
+const leaveFingerprintReview = (state: PelicanState) => ({
+  ...state.fingerprintReview?.previous, fingerprintReview: null,
+});
+
 export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
   visible: false,
   pendingAccountPreviewId: null,
   openAccountPreview: id => {
     // The account page can mount after the result dialog has been minimized.
-    set({ visible: false, pendingAccountPreviewId: id });
+    set({ ...leaveFingerprintReview(get()), visible: false, pendingAccountPreviewId: id });
     window.dispatchEvent(new CustomEvent('app-request-navigate', { detail: 'codex' }));
   },
   takeAccountPreview: () => {
@@ -77,11 +94,27 @@ export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
   dismissedIds: new Set(),
   starting: false,
   startSnapshots: new Map(),
+  fingerprintReview: null,
+  openFingerprintReview: (accountId, model, identity) => {
+    const state = get();
+    if (!accountId.trim() || !model.trim() || fingerprintReviewBlock(state)) return false;
+    const { draft, testMode, sourceMode, selectedAccountIds, providerTargets, fingerprintOptions, fingerprintEffort } = state;
+    set({
+      visible: true, view: 'setup', batch: null, testMode: 'fingerprint', sourceMode: 'accounts',
+      selectedAccountIds: [accountId], providerTargets: [], draft: { ...draft, model },
+      fingerprintReview: {
+        accountId, identity,
+        previous: { draft, testMode, sourceMode, selectedAccountIds, providerTargets, fingerprintOptions, fingerprintEffort },
+      },
+    });
+    return true;
+  },
   open: (accountIds) => {
     const active = get().active;
     const showResults = !!active && (accountIds === undefined || isPelicanRunning(active) || get().starting);
     set({
       visible: true,
+      ...leaveFingerprintReview(get()),
       view: showResults ? 'results' : 'setup',
       batch: showResults ? active : null,
       ...(!showResults && accountIds ? { selectedAccountIds: accountIds, providerTargets: [], sourceMode: 'accounts' as const } : {}),
@@ -89,11 +122,12 @@ export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
   },
   openProviders: (targets) => {
     if (get().starting || isPelicanRunning(get().active)) {
-      set({ visible: true, view: get().active ? 'results' : get().view, batch: get().active });
+      set({ ...leaveFingerprintReview(get()), visible: true, view: get().active ? 'results' : get().view, batch: get().active });
       return;
     }
     set({
       visible: true,
+      ...leaveFingerprintReview(get()),
       view: 'setup',
       batch: null,
       sourceMode: 'providers',
@@ -120,6 +154,7 @@ export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
     const mode: CodexPelicanTestMode = batch.mode === 'fingerprint' ? 'fingerprint' : 'benchmark';
     set({
       visible: true,
+      fingerprintReview: null,
       view: 'setup',
       batch: null,
       testMode: mode,
@@ -138,8 +173,12 @@ export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
       },
     });
   },
-  show: (view) => set({ visible: true, view, ...(view === 'results' ? { batch: get().active } : {}) }),
-  minimize: () => set({ visible: false }),
+  show: (view) => set(state => ({
+    visible: true, view,
+    ...(view !== 'setup' ? leaveFingerprintReview(state) : {}),
+    ...(view === 'results' ? { batch: state.active } : {}),
+  })),
+  minimize: () => set(state => ({ visible: false, ...leaveFingerprintReview(state) })),
   receive: (batch, activate = true) => set((state) => {
     // A new batch can stream before its start invoke returns. Buffer those
     // revisions without letting them steal activation from the current batch.
@@ -164,7 +203,8 @@ export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
       candidate?.id === batch.id && candidate.revision > result.revision ? candidate : result, batch);
     const dismissedIds = new Set(state.dismissedIds);
     dismissedIds.delete(batch.id);
-    return { active: latest, activatedBatchId: batch.id, batch: latest, dismissedIds, visible: true, view: 'results' };
+    return { active: latest, activatedBatchId: batch.id, batch: latest, dismissedIds, visible: true, view: 'results',
+      ...leaveFingerprintReview(state) };
   }),
   start: async (request) => {
     if (get().starting) return;
@@ -176,11 +216,13 @@ export const useCodexPelicanStore = create<PelicanState>((set, get) => ({
   },
   showBatch: (batch) => {
     const active = get().active;
-    set({ view: 'results', visible: true, batch: active?.id === batch.id && active.revision > batch.revision ? active : batch });
+    set({ ...leaveFingerprintReview(get()), view: 'results', visible: true,
+      batch: active?.id === batch.id && active.revision > batch.revision ? active : batch });
   },
   dismiss: async (batchId) => {
     await service.dismissPelican(batchId);
     set((state) => ({
+      ...leaveFingerprintReview(state),
       dismissedIds: new Set([...state.dismissedIds, batchId]),
       active: state.active?.id === batchId ? null : state.active,
       activatedBatchId: state.activatedBatchId === batchId ? null : state.activatedBatchId,

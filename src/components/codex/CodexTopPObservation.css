@@ -1,0 +1,23 @@
+.codex-top-p {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.codex-top-p-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
+.codex-top-p-line strong { color: var(--text-primary); font-weight: 600; }
+.codex-top-p-drift {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+.codex-top-p-drift svg { color: var(--warning); margin-top: 2px; flex-shrink: 0; }

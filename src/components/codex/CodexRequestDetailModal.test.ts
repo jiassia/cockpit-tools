@@ -3,15 +3,26 @@ import test from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { deferred, loadHookModule, settlePromises } from '../../../tests/helpers/reactHookHarness';
 import type { CodexLocalAccessRequestAttempt } from '../../types/codexLocalAccess';
+import { useCodexPelicanStore, fingerprintReviewBlock } from '../../stores/useCodexPelicanStore';
 
 async function mountRequest(
   attempts: CodexLocalAccessRequestAttempt[], tiers: Record<string, unknown> = {},
   clear?: (request: string, sequence: number) => Promise<void>,
+  accounts: Record<string, unknown>[] = [], onClose = () => {},
 ) {
-  const t = (key: string) => key;
+  const t = (key: string, args?: { value?: string }) => args?.value ? `${key} ${args.value}` : key;
+  const useAccounts = Object.assign(() => accounts, { getState: () => ({ accounts }) });
   const modal = loadHookModule(new URL('./CodexRequestDetailModal.tsx', import.meta.url), {
     'react-dom': { createPortal: (view: unknown) => view },
     'react-i18next': { useTranslation: () => ({ t }) },
+    '../../stores/useCodexAccountStore': { useCodexAccountStore: useAccounts },
+    '../../stores/useCodexPelicanStore': {
+      useCodexPelicanStore: Object.assign(
+        (select: (state: ReturnType<typeof useCodexPelicanStore.getState>) => unknown) => select(useCodexPelicanStore.getState()),
+        { getState: useCodexPelicanStore.getState },
+      ),
+      fingerprintReviewBlock,
+    },
     '../../services/codexLocalAccessService': {
       getCodexLocalAccessRequestDetail: async (requestId: string) => ({ requestId, attempts, payloads: [] }),
       clearCodexLocalAccessRequestAffinity: clear,
@@ -30,11 +41,101 @@ async function mountRequest(
   modal.render(() => modal.exports.CodexRequestDetailModal({
     event: { requestId: 'example', success: true, ...tiers },
     maskAccountText: (name: string) => name,
-    onClose() {},
+    onClose,
   }));
   await settlePromises();
   return modal;
 }
+
+const drift = {
+  observed: 0.98, reference: 1, source: 'completed', status: 'drift',
+  clientSet: false, inherited: false, upstreamSet: false,
+} as const;
+
+test('Top P stays with the attempt even without a response model or stored payload', async () => {
+  const html = await renderRequest([
+    attempt(1), { ...attempt(2), topP: { observed: 0, status: 'observed', source: 'json', clientSet: true, upstreamSet: false } },
+    { ...attempt(3), topP: { ...drift, status: 'conflict', observed: 1 } },
+    { ...attempt(4), topP: { observed: 0.995, status: 'observed', source: 'created', inherited: true, upstreamSet: false } },
+  ]);
+  const rows = [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map(match => match[1]);
+  assert.doesNotMatch(rows[0], /codex\.topP/);
+  assert.match(rows[1], /topP\.observed 0\.00.*JSON.*topP\.clientSet.*topP\.omitted/);
+  assert.match(rows[2], /topP\.observed 1\.00.*topP\.conflict/);
+  assert.match(rows[3], /topP\.observed 0\.995.*response\.created.*topP\.inherited.*topP\.omitted/);
+  assert.doesNotMatch(html, /topP\.(drift|review)/);
+});
+
+function reviewButton(node: any): any {
+  if (Array.isArray(node)) return node.map(reviewButton).find(Boolean);
+  if (node?.type === 'button' && node.props.children === 'codex.topP.review') return node.props;
+  return node?.props?.children && reviewButton(node.props.children);
+}
+
+test('a captured missing workspace detects an OAuth login change but independent authorization omits this header', async ctx => {
+  const login = { id: 'second', email: 'same@example.invalid', created_at: 10 };
+  const record = {
+    ...attempt(1), startedAtMs: 20000, accountId: login.id, accountEmail: login.email,
+    upstreamIdentityMetadataCaptured: true, modelId: 'gpt-6.3-astra', topP: drift,
+  };
+  for (const [authorizationRoute, workspace, captured, disabled] of [
+    ['local_gateway', 'new-workspace', true, true],
+    ['local_gateway', undefined, true, false],
+    ['local_gateway', 'new-workspace', false, false],
+    ['official', 'source-workspace', true, false],
+  ] as const) {
+    const modal = await mountRequest([{ ...record, authorizationRoute, upstreamIdentityMetadataCaptured: captured }],
+      {}, undefined, [{ ...login, account_id: workspace }]);
+    ctx.after(modal.unmount);
+    const view = modal.flush();
+    assert.equal(reviewButton(view).disabled, disabled);
+    assert.equal(renderToStaticMarkup(view).includes('codex.topP.reviewUnavailable'), disabled);
+  }
+});
+
+test('Top P review rechecks the login and busy state before closing, without starting a test', async ctx => {
+  const store = useCodexPelicanStore;
+  let closed = 0;
+  let starts = 0;
+  store.setState({ start: async () => { starts++; } });
+  ctx.after(() => store.setState(store.getInitialState(), true));
+  const login = { id: 'second', email: 'same@example.invalid', account_id: 'org-2' };
+  const accounts = [{ ...login, id: 'first' }, login];
+  const modelId = 'gpt-6.3-astra';
+  const modal = await mountRequest([attempt(1), {
+    ...attempt(2), accountId: login.id, accountEmail: login.email, upstreamChatgptAccountId: login.account_id, modelId, topP: drift,
+  }], { accountId: 'first', modelId: 'alias' }, undefined, accounts, () => { closed++; });
+  ctx.after(modal.unmount);
+  const button = () => reviewButton(modal.flush());
+  assert.match(renderToStaticMarkup(modal.flush()), /topP\.observed 0\.98.*topP\.reference 1\.00.*topP\.drift/);
+  const ready = button();
+  assert.equal(ready.disabled, false);
+  accounts.pop();
+  ready.onClick();
+  assert.equal(button().disabled, true);
+  accounts.push({ ...login, account_id: 'changed' });
+  assert.equal(button().disabled, true);
+  accounts[1] = { ...login, email: 'changed@example.invalid' };
+  assert.match(renderToStaticMarkup(modal.flush()), /topP\.reviewUnavailable/);
+  for (const invalid of [{ auth_mode: 'apikey' }, { token_source_mode: 'chatgpt_web_session' }, { authorization_status: 'pending' }]) {
+    accounts[1] = { ...login, ...invalid };
+    assert.equal(button().disabled, true);
+  }
+  accounts[1] = login;
+  store.setState({ starting: true });
+  ready.onClick();
+  assert.equal(button().disabled, true);
+  assert.match(renderToStaticMarkup(modal.flush()), /topP\.reviewBusy/);
+  assert.equal(closed, 0);
+  store.setState({ starting: false });
+  button().onClick();
+  assert.equal(closed, 1);
+  assert.deepEqual(store.getState().selectedAccountIds, ['second']);
+  assert.equal(store.getState().draft.model, modelId);
+  assert.equal(store.getState().testMode, 'fingerprint');
+  store.getState().minimize();
+  assert.equal(starts, 0);
+});
 
 async function renderRequest(attempts: CodexLocalAccessRequestAttempt[], tiers: Record<string, unknown> = {}) {
   const modal = await mountRequest(attempts, tiers);

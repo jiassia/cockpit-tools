@@ -83,6 +83,7 @@ fn native_diagnostic_detail(
                 account_email: item.account_email,
                 model_id: item.model_id,
                 response_model: item.response_model,
+                top_p: item.top_p,
                 request_size: item.request_size,
                 upstream_request_bytes: item.upstream_request_bytes,
                 responses_history_rejection: item.responses_history_rejection,

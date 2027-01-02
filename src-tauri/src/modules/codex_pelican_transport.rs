@@ -1,5 +1,7 @@
 // Deliberately separate from wakeup: bounded streaming, no tools, no model fallback,
 // no API-service startup and no automatic generation retries.
+use crate::modules::codex_top_p as pelican_top_p;
+
 pub const PELICAN_DELIVERY_INSTRUCTIONS: &str = "Follow the output format requested by the user. For HTML or SVG creation tasks, return a complete standalone HTML document without Markdown fences or external dependencies. For other tasks, answer directly in the requested format; do not wrap plain text or JSON in HTML. Do not use external tools or search.";
 const PELICAN_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const PELICAN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -14,6 +16,7 @@ pub struct PelicanChatOutput {
     pub usage: Option<Value>,
     pub response_id: Option<String>,
     pub response_model: Option<String>,
+    pub top_p: Option<pelican_top_p::TopPObservation>,
     pub quota: Option<PelicanQuotaSnapshot>,
 }
 
@@ -72,6 +75,8 @@ struct PelicanSseDecoder {
     received: usize,
     reply: String,
     completed: Option<Value>,
+    top_p: pelican_top_p::TopPCollector,
+    top_p_invalid: bool,
     last_event: Option<String>,
     event_name: Option<String>,
 }
@@ -191,6 +196,7 @@ impl PelicanSseDecoder {
             }
         }
         self.last_event = event.get("type").and_then(Value::as_str).map(str::to_owned);
+        self.top_p_invalid |= event.get("error").is_some_and(|v| !v.is_null());
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 if self.completed.is_none() {
@@ -212,6 +218,22 @@ impl PelicanSseDecoder {
                 {
                     return Err(pelican_event_failure(&event));
                 }
+                // The legacy text/usage parser keeps the last completion. Do not
+                // associate its answer with a different response's first observation.
+                if let Some(previous) = &self.completed {
+                    self.top_p_invalid |= [
+                        "id",
+                        "model",
+                        "status",
+                        "top_p",
+                        "error",
+                        "incomplete_details",
+                    ]
+                    .iter()
+                    .any(|key| previous.get(*key) != response.get(*key));
+                } else {
+                    self.top_p.observe("response.completed", response);
+                }
                 self.completed = Some(response.clone());
             }
             Some("response.failed" | "response.incomplete" | "error") => {
@@ -226,12 +248,19 @@ impl PelicanSseDecoder {
                 {
                     return Err(pelican_event_failure(&event));
                 }
+                if self.last_event.as_deref() == Some("response.created") {
+                    self.top_p.observe("response.created", &event["response"]);
+                }
             }
         }
         Ok(())
     }
 
-    fn finish(mut self, on_delta: &impl Fn(String)) -> Result<PelicanChatOutput, String> {
+    fn finish(
+        mut self,
+        on_delta: &impl Fn(String),
+        context: Option<&pelican_top_p::TopPContext>,
+    ) -> Result<PelicanChatOutput, String> {
         // Accept an unterminated final SSE line, but never infer success from EOF/[DONE].
         if !self.pending.is_empty() {
             self.push(b"\n", on_delta)?;
@@ -253,6 +282,7 @@ impl PelicanSseDecoder {
         } else {
             final_text
         };
+        let model = response.get("model").and_then(Value::as_str);
         Ok(PelicanChatOutput {
             uses_official_authorization: false,
             reply,
@@ -261,10 +291,10 @@ impl PelicanSseDecoder {
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            response_model: response
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            response_model: model.map(str::to_owned),
+            top_p: context
+                .filter(|_| !self.top_p_invalid)
+                .and_then(|ctx| self.top_p.finish(ctx, model)),
             quota: None,
         })
     }
@@ -314,15 +344,22 @@ fn build_pelican_request(
     model: &str,
     effort: &str,
     prompt: &str,
-    _account_id: &str,
-) -> Result<(Vec<u8>, HashMap<String, String>), String> {
-    direct_codex_request(json!({
+    official: bool,
+) -> Result<(Vec<u8>, HashMap<String, String>, pelican_top_p::TopPContext), String> {
+    let body = json!({
         "model": model,
         "input": [{"type":"message", "role":"user", "content":[{"type":"input_text", "text":prompt}]}],
         "instructions": PELICAN_DELIVERY_INSTRUCTIONS,
         "reasoning": {"effort":effort, "summary":"auto"},
         "store":false, "stream":true,
-    }))
+    });
+    let mut context = pelican_top_p::TopPContext::direct(&body, official);
+    if !official {
+        // The provider gateway can rewrite the final upstream request.
+        context.upstream_set = None;
+    }
+    let (bytes, headers) = direct_codex_request(body)?;
+    Ok((bytes, headers, context))
 }
 
 pub async fn run_pelican_chat(
@@ -358,6 +395,12 @@ async fn pelican_with_cancel<T>(
             result.map_err(|_| "PELICAN_TIMEOUT: stage=total operation deadline".to_string())?
         }
     }
+}
+
+// Both OAuth and agent-identity sends are pinned to UPSTREAM_CODEX_BASE_URL.
+// Independent grants use the separate official background transport.
+fn pelican_direct_account(account: &CodexAccount) -> bool {
+    matches!(account.auth_mode, CodexAuthMode::OAuth) && !account.is_web_session_auth()
 }
 
 async fn pelican_chat_inner(
@@ -407,10 +450,10 @@ async fn pelican_chat_inner(
     .await
     .map_err(|_| "PELICAN_TIMEOUT: stage=account preparation".to_string())?
     .map_err(|e| format!("Pelican account preparation: {e}"))??;
-    if account.is_api_key_auth() || account.is_web_session_auth() {
+    if !pelican_direct_account(&account) {
         return Err("PELICAN_UNSUPPORTED_ACCOUNT".into());
     }
-    let (body, mut headers) = build_pelican_request(model, effort, prompt, account_id)?;
+    let (body, mut headers, context) = build_pelican_request(model, effort, prompt, true)?;
     for name in CODEX_OFFICIAL_EMPTY_HEADERS {
         headers
             .entry((*name).to_string())
@@ -511,9 +554,10 @@ async fn pelican_chat_inner(
                 truncate_diagnostic_text(&detail, 1200)
             ));
         }
-        let result = pelican_consume_response(response, PELICAN_IDLE_TIMEOUT, &on_delta)
-            .await
-            .map_err(|error| pelican_safe_error(&account, &error))?;
+        let result =
+            pelican_consume_response(response, PELICAN_IDLE_TIMEOUT, &on_delta, Some(&context))
+                .await
+                .map_err(|error| pelican_safe_error(&account, &error))?;
         return Ok(result);
     }
     Err("PELICAN_STREAM_INCOMPLETE: Agent Identity task rejected after refresh".into())
@@ -545,6 +589,7 @@ async fn pelican_consume_response(
     mut response: reqwest::Response,
     idle_timeout: Duration,
     on_delta: &impl Fn(String),
+    context: Option<&pelican_top_p::TopPContext>,
 ) -> Result<PelicanChatOutput, String> {
     let quota = pelican_quota_snapshot_from_headers(response.headers());
     let mut decoder = PelicanSseDecoder::default();
@@ -566,7 +611,7 @@ async fn pelican_consume_response(
             break;
         }
     }
-    let mut output = decoder.finish(on_delta)?;
+    let mut output = decoder.finish(on_delta, context)?;
     output.quota = quota;
     Ok(output)
 }
@@ -604,7 +649,7 @@ pub(crate) async fn prepare_pelican_fingerprint(
     })
     .await
     .map_err(|_| "pelican.error.accountUnavailable")??;
-    if account.is_api_key_auth() || account.is_web_session_auth() || account.id != account_id {
+    if !pelican_direct_account(&account) || account.id != account_id {
         return Err("PELICAN_UNSUPPORTED_ACCOUNT".into());
     }
     Ok(PelicanFingerprintAccount {
@@ -710,5 +755,169 @@ impl PelicanFingerprintAccount {
         let start = std::time::Instant::now();
         let response = request.send().await.map_err(|_| "PELICAN_NETWORK")?;
         Ok((response, start))
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn pelican_fixture(url: &str, prompt: &str) -> Result<PelicanChatOutput, String> {
+    let (body, headers, context) = build_pelican_request("gpt-6.3-astra", "high", prompt, true)?;
+    let client = Client::builder().no_proxy().build().unwrap();
+    let mut request = client.post(url);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = request
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    pelican_consume_response(response, Duration::from_secs(5), &|_| {}, Some(&context)).await
+}
+
+#[cfg(test)]
+mod pelican_top_p_tests {
+    use super::*;
+    use crate::modules::codex_top_p::{TopPSource, TopPStatus};
+
+    fn decode(tail: &str) -> Result<PelicanChatOutput, String> {
+        decode_chunks(tail, 3)
+    }
+
+    fn decode_chunks(tail: &str, size: usize) -> Result<PelicanChatOutput, String> {
+        let (body, _, context) = build_pelican_request("gpt-6.3-astra", "high", "prompt", true)?;
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert!(request.get("top_p").is_none());
+        let mut decoder = PelicanSseDecoder::default();
+        let wire = format!(
+            "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"r\",\"top_p\":0.98}}}}\r\n\r\n\
+             data: {{\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}}\n\n{tail}"
+        );
+        for chunk in wire.as_bytes().chunks(size) {
+            decoder.push(chunk, &|_| {})?;
+        }
+        decoder.finish(&|_| {}, Some(&context))
+    }
+
+    #[test]
+    fn top_p_requires_valid_reasoning_completion_even_after_answer() {
+        for tail in [
+            "",
+            "data: [DONE]\n\n",
+            r#"data: {"type":"response.done","response":{"id":"r","top_p":0.98}}"#,
+            r#"data: {"type":"response.failed","response":{"id":"r"}}"#,
+            r#"data: {"type":"response.completed","response":{"id":"r","status":"incomplete"}}"#,
+        ] {
+            assert!(decode(tail).is_err(), "{tail}");
+        }
+        let out = decode(r#"data: {"type":"response.completed","response":{"id":"r","status":"completed","usage":{"output_tokens":1}}}"#).unwrap();
+        assert_eq!(out.reply, "OK");
+        assert_eq!(out.usage.unwrap()["output_tokens"], 1);
+        let observation = out.top_p.unwrap();
+        assert_eq!(observation.source, TopPSource::Created);
+        assert_eq!(observation.status, TopPStatus::Drift);
+        assert_eq!(observation.observed, 0.98);
+        assert_eq!(observation.client_set, Some(false));
+        assert_eq!(observation.inherited, Some(false));
+        assert_eq!(observation.upstream_set, Some(false));
+    }
+
+    #[test]
+    fn top_p_reasoning_conflict_and_invalid_terminal_values() {
+        let completed = |response: Value| {
+            decode(&format!(
+                "data: {}\n\n",
+                json!({"type":"response.completed","response":response})
+            ))
+            .unwrap()
+            .top_p
+        };
+        let conflict = completed(json!({"id":"r","top_p":1})).unwrap();
+        assert_eq!(conflict.status, TopPStatus::Conflict);
+        assert_eq!(conflict.observed, 1.);
+        assert_eq!(conflict.source, TopPSource::Completed);
+        assert!(completed(json!({"id":"r","top_p":null})).is_none());
+        assert!(completed(json!({"id":"r","top_p":"0.98"})).is_none());
+        assert!(completed(json!({"id":"r","model":"other","top_p":0.98}))
+            .is_some_and(|p| p.status == TopPStatus::Observed));
+    }
+
+    #[test]
+    fn top_p_conflicting_completions_and_envelope_errors_preserve_the_answer() {
+        let decode = |tail: &str| decode_chunks(tail, usize::MAX);
+        let first = json!({"type":"response.completed","response":{"id":"r","top_p":0.98}});
+        let last = json!({"type":"response.completed","response":{
+            "id":"other","top_p":1,"usage":{"output_tokens":7},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"last"}]}]
+        }});
+        let out = decode(&format!("data: {first}\n\ndata: {last}\n\n")).unwrap();
+        assert_eq!(out.reply, "last");
+        assert_eq!(out.response_id.as_deref(), Some("other"));
+        assert_eq!(out.usage.unwrap()["output_tokens"], 7);
+        assert!(out.top_p.is_none());
+        let repeated = decode(&format!("data: {first}\n\ndata: {first}\n\n")).unwrap();
+        assert_eq!(repeated.top_p.unwrap().observed, 0.98);
+        let changed = json!({"type":"response.completed","response":{"id":"r","top_p":1}});
+        assert!(decode(&format!("data: {first}\n\ndata: {changed}\n\n"))
+            .unwrap()
+            .top_p
+            .is_none());
+        let error = json!({"type":"response.completed","error":{"message":"failed"},
+            "response":{"id":"r","top_p":0.98}});
+        let out = decode(&format!("data: {error}\n\n")).unwrap();
+        assert_eq!(out.reply, "OK");
+        assert!(out.top_p.is_none());
+    }
+
+    #[test]
+    fn top_p_direct_account_routes_are_pinned_to_official_responses() {
+        let mut account = CodexAccount::new(
+            "fixture".into(),
+            "fixture@example.invalid".into(),
+            crate::models::codex::CodexTokens {
+                access_token: "fixture".into(),
+                id_token: String::new(),
+                refresh_token: None,
+            },
+        );
+        account.api_base_url = Some("https://example.invalid/other".into());
+        assert!(pelican_direct_account(&account));
+        let target = resolve_upstream_target(RESPONSES_PATH).unwrap();
+        assert_eq!(
+            build_upstream_url(&account, &target).unwrap(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            crate::modules::chatgpt_plan::inference_url("/responses"),
+            "https://api.openai.com/v1/responses"
+        );
+        account.token_source_mode = "chatgpt_web_session".into();
+        assert!(!pelican_direct_account(&account));
+        account.token_source_mode.clear();
+        account.auth_mode = CodexAuthMode::Apikey;
+        account.api_base_url = Some(UPSTREAM_CODEX_BASE_URL.into());
+        assert!(!pelican_direct_account(&account));
+    }
+
+    #[test]
+    fn top_p_provider_has_no_reference_and_synthetic_events_have_no_observation() {
+        let (_, _, provider) = build_pelican_request("gpt-6.3-astra", "high", "p", false).unwrap();
+        let decode = |context| {
+            let mut decoder = PelicanSseDecoder::default();
+            decoder
+                .push(
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n\
+                      data: {\"type\":\"response.completed\",\"response\":{\"top_p\":0.98}}\n\n",
+                    &|_| {},
+                )
+                .unwrap();
+            decoder.finish(&|_| {}, context).unwrap().top_p
+        };
+        let observed = decode(Some(&provider)).unwrap();
+        assert_eq!(observed.status, TopPStatus::Observed);
+        assert_eq!(observed.client_set, Some(false));
+        assert_eq!(observed.upstream_set, None);
+        assert!(decode(None).is_none());
     }
 }

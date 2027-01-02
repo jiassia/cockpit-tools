@@ -1,10 +1,12 @@
 //! Opt-in scheduled reasoning and fingerprint checks. The scheduler never starts a manual batch,
 //! switches accounts, or stores prompts, raw replies or authentication errors.
 use super::{cache, fingerprint, now, store, valid_account_id};
+use crate::modules::codex_top_p::{RoundTopP, TopPObservation};
 use crate::modules::{codex_account, codex_local_access, codex_wakeup, config, i18n, logger};
 use rusqlite::{params, Connection, OptionalExtension, Result as SqlResult, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Once;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -116,6 +118,8 @@ pub struct Check {
     window_from: Option<i64>,
     window_to: Option<i64>,
     fingerprint: Option<FingerprintCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<RoundTopP>,
     #[serde(skip)]
     reasoning_changed: bool,
     #[serde(skip)]
@@ -164,6 +168,7 @@ pub(super) fn initialize(db: &Connection) -> SqlResult<()> {
         ),
         ("monitor_schedules", "api_action", "TEXT"),
         ("monitor_checks", "fingerprint", "TEXT"),
+        ("monitor_checks", "top_p", "TEXT"),
     ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -532,7 +537,7 @@ pub(crate) fn retire_accounts(ids: Vec<String>) {
 }
 
 fn read_history(db: &Connection, id: &str, before: Option<i64>, cutoff: i64) -> SqlResult<History> {
-    let mut query = db.prepare("SELECT id,checked_at,model,effort,status,score,window_from,window_to,fingerprint
+    let mut query = db.prepare("SELECT id,checked_at,model,effort,status,score,window_from,window_to,fingerprint,top_p
         FROM monitor_checks WHERE account_id=?1 AND id<?2 AND checked_at>=?3 ORDER BY id DESC LIMIT ?4")?;
     let mut items = query
         .query_map(
@@ -551,6 +556,12 @@ fn read_history(db: &Connection, id: &str, before: Option<i64>, cutoff: i64) -> 
                         .get::<_, Option<String>>(8)?
                         .map(|v| decode(8, v))
                         .transpose()?,
+                    // A damaged optional diagnostic must not hide the rest of the page.
+                    top_p: row
+                        .get::<_, Option<String>>(9)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| serde_json::from_str::<RoundTopP>(&v).ok()),
                     reasoning_changed: false,
                     fingerprint_changed: false,
                 })
@@ -660,6 +671,7 @@ impl Schedule {
             window_from: from,
             window_to: to,
             fingerprint: None,
+            top_p: None,
             reasoning_changed: was_confirmed != self.confirmed,
             fingerprint_changed: false,
         }
@@ -778,7 +790,7 @@ fn complete(
     at: i64,
     finished: i64,
 ) -> SqlResult<Option<Check>> {
-    complete_round(db, job, observed, None, at, finished)
+    complete_round(db, job, observed, None, None, at, finished)
 }
 
 fn complete_round(
@@ -786,10 +798,12 @@ fn complete_round(
     mut job: Schedule,
     observed: Observation,
     fingerprint: Option<(fingerprint::Reading, Option<String>)>,
+    top_p: Option<RoundTopP>,
     at: i64,
     finished: i64,
 ) -> SqlResult<Option<Check>> {
     let mut check = job.record(observed, at);
+    check.top_p = top_p;
     if let Some((reading, identity)) =
         fingerprint.filter(|_| job.settings.options.mode != Mode::Reasoning)
     {
@@ -832,10 +846,10 @@ fn complete_round(
     if updated == 0 {
         return Ok(None);
     }
-    tx.execute("INSERT INTO monitor_checks(account_id,checked_at,model,effort,status,score,window_from,window_to,fingerprint)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![job.settings.account_id,at,check.model,
+    tx.execute("INSERT INTO monitor_checks(account_id,checked_at,model,effort,status,score,window_from,window_to,fingerprint,top_p)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![job.settings.account_id,at,check.model,
         check.effort,check.status,check.score,check.window_from,check.window_to,
-        check.fingerprint.as_ref().map(encode).transpose()?])?;
+        check.fingerprint.as_ref().map(encode).transpose()?,check.top_p.as_ref().map(encode).transpose()?])?;
     check.id = tx.last_insert_rowid();
     tx.commit()?;
     let apply_api = check
@@ -931,63 +945,97 @@ pub(crate) fn current_identity(id: &str) -> Option<String> {
     ))
 }
 
-type RoundResult = (Observation, Option<(fingerprint::Reading, Option<String>)>);
+struct RoundResult {
+    reasoning: Observation,
+    reasoning_identity: Option<String>,
+    reasoning_top_p: Option<TopPObservation>,
+    fingerprint: Option<(fingerprint::Reading, Option<String>)>,
+}
 
-async fn observe(settings: &Settings, at: i64) -> RoundResult {
-    let options = &settings.options;
-    let reasoning = if options.mode == Mode::Fingerprint {
-        Observation::Unscored
-    } else {
-        reasoning_check(settings, at).await
-    };
-    if options.mode == Mode::Reasoning {
-        return (reasoning, None);
-    }
+async fn identity_before_request(settings: &Settings) -> Option<String> {
     let id = settings.account_id.clone();
-    let identity = tokio::task::spawn_blocking(move || current_identity(&id))
+    tokio::task::spawn_blocking(move || current_identity(&id))
         .await
         .ok()
-        .flatten();
-    let reading = if identity.is_some() && options.valid() {
-        tokio::time::timeout(
-            Duration::from_secs(300),
-            Box::pin(fingerprint::scheduled(
+        .flatten()
+}
+
+async fn observe(settings: &Settings, at: i64) -> RoundResult {
+    observe_with(
+        settings,
+        at,
+        |prompt| async move {
+            let (_cancel, receiver) = watch::channel(false);
+            codex_local_access::run_pelican_chat(
                 &settings.account_id,
                 &settings.model,
                 &settings.effort,
-                options.minimum_confidence,
-            )),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    } else {
-        None
-    };
-    (
-        reasoning,
-        Some((
-            reading.unwrap_or_else(|| fingerprint::Reading::skipped("failed")),
-            identity,
+                &prompt,
+                receiver,
+                |_| {},
+            )
+            .await
+        },
+        Box::pin(fingerprint::scheduled(
+            &settings.account_id,
+            &settings.model,
+            &settings.effort,
+            settings.options.minimum_confidence,
         )),
     )
+    .await
 }
 
-async fn reasoning_check(settings: &Settings, at: i64) -> Observation {
+async fn observe_with<F>(
+    settings: &Settings,
+    at: i64,
+    chat: impl FnOnce(String) -> F,
+    samples: impl Future<Output = Result<fingerprint::Reading, String>>,
+) -> RoundResult
+where
+    F: Future<Output = Result<codex_local_access::PelicanChatOutput, String>>,
+{
+    let options = &settings.options;
+    let mut result = RoundResult {
+        reasoning: Observation::Unscored,
+        reasoning_identity: None,
+        reasoning_top_p: None,
+        fingerprint: None,
+    };
+    if options.mode != Mode::Fingerprint {
+        result.reasoning_identity = identity_before_request(settings).await;
+        (result.reasoning, result.reasoning_top_p) = reasoning_check(at, chat).await;
+    }
+    if options.mode != Mode::Reasoning {
+        // A login can change while the reasoning request is running.
+        let identity = identity_before_request(settings).await;
+        let reading = if identity.is_some() && options.valid() {
+            tokio::time::timeout(Duration::from_secs(300), samples)
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        result.fingerprint = Some((
+            reading.unwrap_or_else(|| fingerprint::Reading::skipped("failed")),
+            identity,
+        ));
+    }
+    result
+}
+
+async fn reasoning_check<F>(
+    at: i64,
+    chat: impl FnOnce(String) -> F,
+) -> (Observation, Option<TopPObservation>)
+where
+    F: Future<Output = Result<codex_local_access::PelicanChatOutput, String>>,
+{
     let (prompt, answer) = challenge(at);
-    let (_cancel, receiver) = watch::channel(false);
-    match codex_local_access::run_pelican_chat(
-        &settings.account_id,
-        &settings.model,
-        &settings.effort,
-        &prompt,
-        receiver,
-        |_| {},
-    )
-    .await
-    {
-        Ok(out) => grade(&out.reply, answer),
-        Err(_) => Observation::Failed,
+    match chat(prompt).await {
+        Ok(out) => (grade(&out.reply, answer), out.top_p),
+        Err(_) => (Observation::Failed, None),
     }
 }
 
@@ -996,21 +1044,42 @@ async fn commit_observation(
     observed: RoundResult,
     at: i64,
 ) -> Result<Option<Check>, String> {
-    let (reasoning, mut fp) = observed;
+    let RoundResult {
+        reasoning,
+        reasoning_identity,
+        reasoning_top_p,
+        mut fingerprint,
+    } = observed;
     let _commit = COMMIT.lock().await;
     database(move |db| {
-        if let Some((reading, before)) = &mut fp {
-            if reading.probability.is_some() && *before != current_identity(&saved.settings.account_id) {
+        let identity = std::cell::LazyCell::new(|| current_identity(&saved.settings.account_id));
+        let mut top_p = RoundTopP {
+            reasoning: reasoning_top_p
+                .filter(|_| reasoning_identity.is_some() && reasoning_identity == *identity),
+            fingerprint: None,
+        };
+        if let Some((reading, before)) = &mut fingerprint {
+            if reading.probability.is_some() && *before != *identity {
                 *reading = fingerprint::Reading::skipped("failed");
+            } else if reading.top_p_samples.iter().any(Option::is_some)
+                && before.is_some()
+                && *before == *identity
+            {
+                top_p.fingerprint = Some(std::mem::take(&mut reading.top_p_samples));
             }
         }
-        let result = complete_round(db, saved, reasoning, fp, at, now())?;
-        if result.as_ref().and_then(|c| c.fingerprint.as_ref()).is_some_and(|fp|
-            fp.api_action.is_some() || fp.auto_excluded) {
+        let top_p = (top_p.reasoning.is_some() || top_p.fingerprint.is_some()).then_some(top_p);
+        let result = complete_round(db, saved, reasoning, fingerprint, top_p, at, now())?;
+        if result
+            .as_ref()
+            .and_then(|c| c.fingerprint.as_ref())
+            .is_some_and(|fp| fp.api_action.is_some() || fp.auto_excluded)
+        {
             publish_actions(db)?;
         }
         Ok(result)
-    }).await
+    })
+    .await
 }
 
 async fn run(app: &AppHandle, job: Schedule, at: i64) -> Result<(), String> {
@@ -1101,6 +1170,10 @@ pub fn start(app: AppHandle) {
 }
 
 #[cfg(test)]
+#[path = "codex_pelican_monitor/top_p_tests.rs"]
+mod top_p_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1151,6 +1224,7 @@ mod tests {
         }
         fingerprint::Reading {
             verdict: verdict.into(),
+            top_p_samples: Vec::new(),
             prediction: Some(
                 if verdict == "match" {
                     "fixture"
@@ -1175,10 +1249,62 @@ mod tests {
             job,
             Observation::Unscored,
             Some((reading(verdict), Some("identity-a".into()))),
+            None,
             at,
             at + 1,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn top_p_drift_does_not_change_thresholds_notifications_or_actions() {
+        let drift = serde_json::from_value(serde_json::json!({
+            "source":"completed", "observed":0.98, "status":"drift",
+            "upstreamSet":false, "clientSet":false, "inherited":false, "reference":1.0
+        }))
+        .unwrap();
+        let run = |top_p: Option<RoundTopP>| {
+            let mut db = fixture();
+            let cfg = fp_settings();
+            set_at(&mut db, &cfg, 0).unwrap();
+            let mut changes = Vec::new();
+            for verdict in [
+                "match", "match", "match", "mismatch", "mismatch", "mismatch", "match",
+            ] {
+                let at = find(&db, "a").unwrap().unwrap().next_at;
+                let job = take(&mut db, at);
+                let event = complete_round(
+                    &mut db,
+                    job,
+                    Observation::Unscored,
+                    Some((reading(verdict), Some("identity-a".into()))),
+                    top_p.clone(),
+                    at,
+                    at + 1,
+                )
+                .unwrap();
+                let saved = find(&db, "a").unwrap().unwrap();
+                let notify = event
+                    .as_ref()
+                    .is_some_and(|check| should_notify(check, &cfg.options));
+                changes.push((
+                    saved.fingerprint_streak,
+                    notify,
+                    saved.auto_excluded,
+                    saved.api_action,
+                ));
+            }
+            changes
+        };
+        let baseline = run(None);
+        assert_eq!(baseline[5], (3, true, true, Some("paused".into())));
+        assert_eq!(
+            baseline,
+            run(Some(RoundTopP {
+                reasoning: None,
+                fingerprint: Some(vec![None, Some(drift), None]),
+            }))
+        );
     }
 
     #[test]
@@ -1309,11 +1435,17 @@ mod tests {
         .unwrap();
         assert_eq!(changed.fingerprint_streak, 0);
         let bad = || Some((reading("mismatch"), Some("identity-a".into())));
-        assert!(
-            complete_round(&mut db, old, Observation::Unscored, bad(), next, next + 2)
-                .unwrap()
-                .is_none()
-        );
+        assert!(complete_round(
+            &mut db,
+            old,
+            Observation::Unscored,
+            bad(),
+            None,
+            next,
+            next + 2
+        )
+        .unwrap()
+        .is_none());
         let first = take(&mut db, changed.next_at);
         for _ in 0..2 {
             assert!(complete_round(
@@ -1321,6 +1453,7 @@ mod tests {
                 first.clone(),
                 Observation::Unscored,
                 bad(),
+                None,
                 changed.next_at,
                 changed.next_at + 1
             )
@@ -1340,11 +1473,17 @@ mod tests {
             at + 1,
         )
         .unwrap();
-        assert!(
-            complete_round(&mut db, late, Observation::Unscored, bad(), at, at + 2)
-                .unwrap()
-                .is_none()
-        );
+        assert!(complete_round(
+            &mut db,
+            late,
+            Observation::Unscored,
+            bad(),
+            None,
+            at,
+            at + 2
+        )
+        .unwrap()
+        .is_none());
         assert!(read_exclusions(&db).unwrap().is_empty());
         assert!(find(&db, "a").unwrap().unwrap().api_action.is_none());
     }
@@ -1375,6 +1514,7 @@ mod tests {
                 job,
                 Observation::Scored(0),
                 Some((reading("mismatch"), Some(identity.into()))),
+                None,
                 at,
                 at + 1,
             )
@@ -1469,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_reasoning_schedules_and_history_migrate_without_opt_in() {
+    fn top_p_existing_reasoning_schedules_and_history_migrate_without_opt_in() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE monitor_schedules(
             account_id TEXT PRIMARY KEY,enabled INTEGER,interval_minutes INTEGER,model TEXT,effort TEXT,
@@ -1488,6 +1628,21 @@ mod tests {
         let history = read_history(&db, "a", None, 0).unwrap();
         assert!(history.items[0].fingerprint.is_none());
         assert_eq!(history.items[0].score, Some(1));
+        assert!(history.items[0].top_p.is_none());
+        assert!(!encode(&history).unwrap().contains("topP"));
+        let old_value: Option<String> = db
+            .query_row("SELECT top_p FROM monitor_checks WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(old_value.is_none());
+        for broken in ["''", "'{'", "'invalid'", "x'80'"] {
+            db.execute(&format!("UPDATE monitor_checks SET top_p={broken}"), [])
+                .unwrap();
+            let history = read_history(&db, "a", None, 0).unwrap();
+            assert!(history.items[0].top_p.is_none());
+            assert_eq!(history.items[0].score, Some(1));
+        }
     }
 
     #[test]

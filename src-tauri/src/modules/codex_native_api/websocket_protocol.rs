@@ -173,3 +173,31 @@ pub(super) fn is_interrupt_rejection(event: &Value) -> bool {
         .filter_map(|field| error.get(field).and_then(Value::as_str))
         .any(|value| value.to_ascii_lowercase().contains("response.interrupt"))
 }
+
+#[cfg(test)]
+#[test]
+fn top_p_shorthand_distinguishes_inheritance_from_explicit_null_and_new_turns() {
+    use serde_json::json;
+
+    let previous = json!({"model":"gpt-6.3-astra","top_p":0.98});
+    for (body, client, inherited) in [
+        (json!({"type":"response.append","input":[]}), false, true),
+        (json!({"type":"response.create","input":[]}), false, true),
+        (
+            json!({"type":"response.append","input":[],"top_p":null}),
+            true,
+            false,
+        ),
+        (
+            json!({"type":"response.create","input":[],"model":"gpt-6.2-sol"}),
+            false,
+            false,
+        ),
+    ] {
+        let size = super::super::request_metrics::measure(&body, 80, "/v1/responses");
+        let normalized = normalize_create(body, Some(&previous), Some("r")).unwrap();
+        let size = size.after_normalize_create(&normalized);
+        assert_eq!(size.client_top_p_set, Some(client));
+        assert_eq!(size.top_p_inherited, Some(inherited));
+    }
+}

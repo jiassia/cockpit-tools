@@ -27,6 +27,7 @@ import type {
 } from '../../../types/codexPelican';
 import { ModalErrorMessage, useModalErrorState } from '../../ModalErrorMessage';
 import { pelicanError } from './pelicanUtils';
+import { CodexTopPObservation } from '../CodexTopPObservation';
 
 interface TokenUsageSummary {
   input: number;
@@ -128,6 +129,7 @@ export function PelicanFingerprintCard({
   const [detailTab, setDetailTab] = useState<'overview' | 'samples' | 'tokenizer'>('overview');
   const [busy, setBusy] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const runVersion = useRef(0);
   const error = useModalErrorState();
 
   const terminal = item.status !== 'running' && item.status !== 'queued';
@@ -138,25 +140,31 @@ export function PelicanFingerprintCard({
 
   useEffect(() => {
     setArtifact(null);
-  }, [batch.id, item.id, item.startedAt]);
+    setDetailsOpen(false);
+    setBusy(false);
+    return () => { runVersion.current++; };
+  }, [batch.id, item.id, item.startedAt, terminal]);
 
   const runAction = async (operation: () => Promise<void>) => {
     if (busy) return;
+    const version = runVersion.current;
     setBusy(true);
     error.clear();
     try {
       await operation();
     } catch (cause) {
-      error.set(pelicanError(cause, t));
+      if (version === runVersion.current) error.set(pelicanError(cause, t));
     } finally {
-      setBusy(false);
+      if (version === runVersion.current) setBusy(false);
     }
   };
 
   const openDetails = (tab: 'overview' | 'samples' | 'tokenizer') => {
     void runAction(async () => {
       if (!artifact && terminal) {
+        const version = runVersion.current;
         const loaded = await artifactPelican(batch.id, item.id);
+        if (version !== runVersion.current) return;
         setArtifact(loaded);
       }
       setDetailTab(tab);
@@ -210,6 +218,10 @@ export function PelicanFingerprintCard({
       : null;
 
   const samples = fp?.samples ?? [];
+  const detailSamples = artifact?.fingerprint?.samples ?? [];
+  const sampleTopP = (index: number) => detailSamples.find(sample => sample.index === index)?.topP
+    ?? samples.find(sample => sample.index === index)?.topP ?? null;
+  const fingerprint = Array.from({ length: Math.max(3, samples.length, detailSamples.length) }, (_, i) => sampleTopP(i));
   const completedSamples = samples.filter((s) => s.status === 'completed').length;
   const fullCandidates = extractFullCandidates(artifact, fp);
 
@@ -227,6 +239,8 @@ export function PelicanFingerprintCard({
           {samples.length > 0 && ` · ${completedSamples}/${samples.length}`}
         </span>
       </div>
+
+      <CodexTopPObservation t={t} round={{ fingerprint }} />
 
       {!terminal && (
         <div className="pelican-fp-live">
@@ -515,7 +529,7 @@ export function PelicanFingerprintCard({
 
               {detailTab === 'samples' && (
                 <div className="pelican-fp-detail-section">
-                  {(artifact?.fingerprint?.samples ?? []).map((sample) => (
+                  {detailSamples.map((sample) => (
                     <details className="pelican-score" key={sample.index} open={sample.index === 0}>
                       <summary>
                         <span>
@@ -535,6 +549,7 @@ export function PelicanFingerprintCard({
                           {sample.responseId ? ` (${sample.responseId})` : ''}
                         </p>
                       )}
+                      <CodexTopPObservation t={t} observation={sampleTopP(sample.index)} sampleDetail />
                       <p className="pelican-muted">{t('pelican.prompt')}:</p>
                       <pre className="pelican-detail-output pelican-fp-sample-pre">{sample.prompt}</pre>
                       <p className="pelican-muted">{t('pelican.rawReply')}:</p>

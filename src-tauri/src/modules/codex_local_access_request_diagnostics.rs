@@ -632,9 +632,25 @@ fn merge_request_diagnostics(
             .iter_mut()
             .find(|old| old.sequence == attempt.sequence)
         {
-            Some(old) if newer => {
+            Some(old) => {
                 let same_attempt = old.account_id == attempt.account_id
                     && old.started_at_ms == attempt.started_at_ms;
+                // The asynchronous writer can receive a partial snapshot first.
+                // Only successful snapshots of this exact attempt share evidence.
+                if same_attempt
+                    && old.model_id == attempt.model_id
+                    && old.success
+                    && attempt.success
+                {
+                    if newer {
+                        attempt.top_p = attempt.top_p.or(old.top_p);
+                    } else {
+                        old.top_p = old.top_p.or(attempt.top_p);
+                    }
+                }
+                if !newer {
+                    continue;
+                }
                 if !attempt.upstream_identity_metadata_captured && same_attempt {
                     attempt.upstream_identity_metadata_captured =
                         old.upstream_identity_metadata_captured;
@@ -681,7 +697,6 @@ fn merge_request_diagnostics(
                 }
                 *old = attempt;
             }
-            Some(_) => {}
             None => previous.attempts.push(attempt),
         }
     }

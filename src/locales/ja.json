@@ -3642,6 +3642,25 @@
     "other_group": "その他のモデル"
   },
   "codex": {
+    "topP": {
+      "observed": "上流の Top P {{value}}",
+      "reference": "経験的な参考値 {{value}}",
+      "drift": "推論能力低下の疑い",
+      "conflict": "応答データに不整合があります",
+      "sample": "サンプル {{index}}",
+      "reasoning": "推論問題",
+      "fingerprint": "モデル指紋",
+      "clientSet": "クライアントで設定済み",
+      "inherited": "前のターンから継承",
+      "upstreamSet": "上流に送信済み",
+      "omitted": "上流に未送信",
+      "review": "指紋の再確認画面を開く",
+      "reviewUnavailable": "アカウントが利用できないか、ログイン時のユーザー情報が変わりました。",
+      "reviewBusy": "テストを開始中または実行中です。",
+      "reviewEditing": "先に現在のテストの設定を完了してください。",
+      "reviewCost": "指紋テストを開始するとアカウントの利用枠を消費します。",
+      "reviewModel": "選択したモデルのサポート状況を確認できません。利用可能なモデルを選択してください。"
+    },
     "card": {
       "accountId": "アカウント ID",
       "profile": "アカウント情報",

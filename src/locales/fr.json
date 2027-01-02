@@ -3642,6 +3642,25 @@
     "other_group": "Autres modèles"
   },
   "codex": {
+    "topP": {
+      "observed": "Top P du serveur en amont {{value}}",
+      "reference": "Référence empirique {{value}}",
+      "drift": "Baisse de raisonnement possible",
+      "conflict": "Données de réponse incohérentes",
+      "sample": "Échantillon {{index}}",
+      "reasoning": "Raisonnement",
+      "fingerprint": "Empreinte modèle",
+      "clientSet": "Défini par le client",
+      "inherited": "Hérité du tour précédent",
+      "upstreamSet": "Envoyé au serveur en amont",
+      "omitted": "Non envoyé au serveur en amont",
+      "review": "Ouvrir la vérification de l’empreinte",
+      "reviewUnavailable": "Le compte est indisponible ou l’identité de connexion a changé.",
+      "reviewBusy": "Un test démarre ou est déjà en cours.",
+      "reviewEditing": "Terminez d’abord la configuration du test en cours.",
+      "reviewCost": "Le lancement d’un test d’empreinte consomme une partie du quota du compte.",
+      "reviewModel": "Impossible de confirmer la prise en charge du modèle sélectionné. Choisissez un modèle disponible."
+    },
     "card": {
       "accountId": "ID du compte",
       "profile": "Détails du compte",

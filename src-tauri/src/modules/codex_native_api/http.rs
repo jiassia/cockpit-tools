@@ -1010,6 +1010,9 @@ async fn forward_with_policy(
         || String::from_utf8_lossy(&bytes),
     );
     let mut value = serde_json::from_slice::<Value>(&bytes).ok();
+    if let Some(response) = value.as_ref().filter(|_| status.is_success() && !compact) {
+        tracker.observe_top_p_json(response);
+    }
     let mut normalized = false;
     if inline_compaction && status.is_success() {
         if let Some(value) = &mut value {
@@ -1334,6 +1337,8 @@ impl StreamingResponse {
             let public_frame = super::response_wire::visible_frame(&frame.bytes, super::output_error::is_codex_client(&self.prepared.source_headers));
             let mut outgoing = frame.bytes.clone();
             if let Some(mut event) = frame.value {
+                self.tracker
+                    .observe_top_p_event(frame.identity_event.as_ref().unwrap_or(&event));
                 self.tracker.first_response_event(&event);
                 if !self.prepared.compact && self.observation.check_product(&mut event, &self.prepared.source_body) {
                     frame.identity_event = None;
@@ -1563,6 +1568,7 @@ async fn collect_sse(
                         continue 'read;
                     }
                     let Some(mut event) = frame.value else { continue };
+                    tracker.observe_top_p_event(frame.identity_event.as_ref().unwrap_or(&event));
                     tracker.first_response_event(&event);
                     if !prepared.compact && observation.check_product(&mut event, &prepared.source_body) {
                         frame.identity_event = None;
@@ -1626,6 +1632,7 @@ async fn collect_sse(
                         continue 'read;
                     }
                     let Some(mut event) = frame.value else { continue };
+                    tracker.observe_top_p_event(frame.identity_event.as_ref().unwrap_or(&event));
                     tracker.first_response_event(&event);
                     if !prepared.compact && observation.check_product(&mut event, &prepared.source_body) {
                         frame.identity_event = None;

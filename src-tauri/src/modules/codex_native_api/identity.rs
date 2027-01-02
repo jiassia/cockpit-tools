@@ -91,6 +91,10 @@ impl RequestIdentity {
         self.turn_id.as_deref()
     }
 
+    pub(super) fn is_summary_request(&self, body: &Value) -> bool {
+        summary_from_metadata(self.canonical_metadata.as_ref(), body)
+    }
+
     pub(super) fn restrict_session_mapping(&mut self, allowed: bool) -> bool {
         self.session_identity_mapping_enabled &= allowed;
         self.session_identity_mapping_enabled
@@ -298,11 +302,12 @@ pub(super) fn is_summary_request(
     body: &Value,
 ) -> Result<bool, ServiceError> {
     let metadata = canonical_metadata(headers, body)?;
-    if let Some(kind) = metadata
-        .as_ref()
-        .and_then(|metadata| metadata["request_kind"].as_str())
-    {
-        return Ok(kind == "compaction");
+    Ok(summary_from_metadata(metadata.as_ref(), body))
+}
+
+fn summary_from_metadata(metadata: Option<&Value>, body: &Value) -> bool {
+    if let Some(kind) = metadata.and_then(|metadata| metadata["request_kind"].as_str()) {
+        return kind == "compaction";
     }
     // Older clients may omit request_kind. Recognize only the stock final user
     // prompt from Codex's prompts/templates/compact/prompt.md.
@@ -311,7 +316,7 @@ pub(super) fn is_summary_request(
         .and_then(|items| items.last())
         .filter(|item| item["role"] == "user" && item["type"].as_str().is_none_or(|kind| kind == "message"))
     else {
-        return Ok(false);
+        return false;
     };
     let text = message["content"].as_str().or_else(|| {
         let [part] = message["content"].as_array()?.as_slice() else {
@@ -321,7 +326,7 @@ pub(super) fn is_summary_request(
             .then(|| part["text"].as_str())
             .flatten()
     });
-    Ok(text.is_some_and(|text| {
+    text.is_some_and(|text| {
         let text = text.trim();
         if text.len() > 512 {
             return false;
@@ -329,7 +334,7 @@ pub(super) fn is_summary_request(
         let text = text.replace("\r\n", "\n");
         format!("{:x}", Sha256::digest(text.as_bytes()))
             == "bab68c28f14288fc320a002bf87e6e53c3bb88288eb047893a9e65c96ef9c35c"
-    }))
+    })
 }
 
 fn parse_metadata(raw: &str) -> Result<Value, ServiceError> {
